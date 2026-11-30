@@ -1,12 +1,13 @@
 """Collect oracle episodes with irregular-time sensing and delayed chunked control (see ocbench.mjwarp.timing).
 
-Each wave runs `nworld` episodes in parallel. The oracle reads the true state every `--query_period` seconds and
-commands a chunk of absolute joint targets that takes effect after a sampled delay. Every sensor sample is saved with
-its exact capture and arrival times; an episode's samples end when it succeeds or times out.
+Each wave runs one episode in each of `nworld` worlds. The oracle reads the true state every `--query_period` seconds
+and commands a chunk of absolute joint targets that takes effect after a sampled delay. Every sensor sample is saved
+with its exact capture and arrival times; an episode's samples end when it succeeds or times out (samples captured
+before then are kept even if they would arrive later).
 
-Output: one .npz per wave with keys '<sensor>/<field>' (world, episode, capture_time, arrival_time, qpos, qvel,
-command, and pixels for cameras), 'chunk/<field>' (world, episode, issue_time, start_time, targets), and
-'episode/<field>' (world, episode, reset_seed, success, end_time).
+Output: one .npz per wave with keys '<sensor>/<field>' (world, capture_time, arrival_time, qpos, qvel, command, and
+pixels for cameras), 'chunk/<field>' (world, issue_time, start_time, targets), and 'episode/<field>' (world,
+reset_seed, success, end_time). Times are seconds since the episode start.
 """
 
 import pathlib
@@ -96,6 +97,8 @@ def collect_wave(wave, rng):
             camera=camera,
         )
     chunk_len = int(round(query_period / FLAGS.stride))
+    if chunk_len < 1:
+        raise ValueError('The query period must be at least one stride.')
     control = ControlSpec(
         stride=FLAGS.stride, max_chunk_len=chunk_len, delay=_range(FLAGS.delay), interpolation=FLAGS.interpolation
     )
@@ -126,18 +129,25 @@ def collect_wave(wave, rng):
         for name in sensors:
             if events[name] is not None:
                 logs[name].append(events[name])
-        solved = events['success'] & running
-        end_time[solved] = timed.episode_time(np.flatnonzero(solved))
-        success |= solved
+        solved = np.flatnonzero(events['success'] & running)
+        end_time[solved] = timed.episode_time(solved)
+        success[solved] = True
+        if len(solved):
+            timed.pause_worlds(solved)
         if success.all():
             break
+    events = timed.flush()
+    for name in sensors:
+        if events[name] is not None:
+            logs[name].append(events[name])
 
     out = {}
     for name, parts in logs.items():
-        events = {key: np.concatenate([p[key] for p in parts]) for key in parts[0]}
+        if not parts:
+            continue
+        events = {key: np.concatenate([p[key] for p in parts]) for key in parts[0] if key != 'episode'}
         keep = events['capture_time'] <= end_time[events['world']]
         out.update({f'{name}/{key}': value[keep] for key, value in events.items()})
-        out[f'{name}/episode'] = np.zeros(keep.sum(), dtype=np.int64) + wave
     for key in ('world', 'issue_time', 'start_time', 'targets'):
         out[f'chunk/{key}'] = np.concatenate([c[key] for c in chunks])
     out['episode/world'] = np.arange(FLAGS.nworld)
@@ -155,7 +165,7 @@ def main(_):
         out = collect_wave(wave, rng)
         path = save_dir / f'wave{wave:04d}.npz'
         np.savez_compressed(path, **out)
-        cams = ', '.join(f'{c}: {len(out[f"{c}/world"])} frames' for c in FLAGS.cameras)
+        cams = ', '.join(f'{c}: {len(out.get(f"{c}/world", []))} frames' for c in FLAGS.cameras)
         print(
             f'{path}: success {out["episode/success"].mean():.3f}, '
             f'proprio: {len(out["proprio/world"])} samples, {cams}, chunks: {len(out["chunk/world"])}'

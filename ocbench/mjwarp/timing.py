@@ -107,8 +107,8 @@ class _Sensor:
         max_rate = _upper(spec.rate_hz) * (1.0 + 5.0 * spec.clock_drift)
         self.length = int(np.ceil(horizon * max_rate)) + 4
         self.capacity = int(np.ceil(window_ticks * dt * max_rate)) + 2
-        self.capture = np.full((nworld, self.length), _NEVER, dtype=np.int64)
-        self.arrival = np.full((nworld, self.length), _NEVER, dtype=np.int64)
+        self.capture = np.full((nworld, self.length), _NEVER, dtype=np.int32)
+        self.arrival = np.full((nworld, self.length), _NEVER, dtype=np.int32)
         self.cursor = np.zeros(nworld, dtype=np.int64)
         self.dropped = np.zeros(nworld, dtype=np.int64)
         self.queue = []
@@ -121,7 +121,9 @@ class _Sensor:
         jitter = np.clip(spec.jitter * rng.standard_normal(n), -0.45 * period, 0.45 * period)
         times = rng.uniform(0.0, period) + period * np.arange(n) + jitter
         ticks = start_tick + 1 + np.rint(np.maximum(times, 0.0) / dt).astype(np.int64)
-        ticks = np.unique(ticks[ticks < start_tick + horizon_ticks])
+        ticks = ticks[ticks < start_tick + horizon_ticks]
+        drawn = len(ticks)
+        ticks = np.unique(ticks)  # Draws that round to the same tick count as dropped.
         latency = _sample(spec.latency, rng, 1)[0] + spec.latency_jitter * rng.standard_normal(len(ticks))
         arrival = ticks + np.rint(np.maximum(latency, 0.0) / dt).astype(np.int64)
         keep = rng.random(len(ticks)) >= spec.dropout
@@ -129,16 +131,17 @@ class _Sensor:
         self.capture[world] = _NEVER
         self.arrival[world] = _NEVER
         self.capture[world, : len(ticks)] = ticks
-        self.arrival[world, : len(ticks)] = arrival
+        self.arrival[world, : len(ticks)] = np.minimum(arrival, _NEVER)
         self.cursor[world] = 0
-        self.dropped[world] = int((~keep).sum())
+        self.dropped[world] = drawn - len(ticks)
 
 
 class TimedMjWarpEnv:
     """Multi-rate, jittered, delayed sensing and delayed chunked control on top of a `ManipulationMjWarpEnv`.
 
     Time advances in windows of `window` seconds (one CUDA graph launch each); policies query and submit between
-    windows. Times returned to the caller are seconds since the start of each world's episode.
+    windows. Task logic that the environment runs once per control step (e.g., Switch and Chamber button states) runs
+    once per window. Times returned to the caller are seconds since the start of each world's episode.
     """
 
     def __init__(
@@ -149,6 +152,7 @@ class TimedMjWarpEnv:
         window: Optional[float] = None,
         max_episode_time: float = 60.0,
         render_batch: int = 128,
+        pending_slots: int = 8,
         seed: Optional[int] = None,
     ):
         from ocbench.mjwarp.envs.manipulation import ManipulationMjWarpEnv
@@ -165,7 +169,10 @@ class TimedMjWarpEnv:
         self.stride_ticks = int(_ticks(control.stride, self.dt))
         self.window_ticks = int(_ticks(control.stride if window is None else window, self.dt))
         self.horizon_ticks = int(_ticks(max_episode_time, self.dt))
+        if self.stride_ticks < 1 or self.window_ticks < 1 or control.max_chunk_len < 1:
+            raise ValueError('The stride, window, and maximum chunk length must be positive.')
         self.render_batch = int(render_batch)
+        self.pending_slots = int(pending_slots)
         self.rng = np.random.default_rng(seed)
         nworld = env.nworld
         self.sensors = {
@@ -176,6 +183,10 @@ class TimedMjWarpEnv:
         self.start_tick = np.zeros(nworld, dtype=np.int64)
         self.episode = np.zeros(nworld, dtype=np.int64)
         self.success = np.zeros(nworld, dtype=bool)
+        self.overwritten_chunks = 0  # Pending chunks discarded because all pending slots of a world were in use.
+        self._seq = np.zeros(nworld, dtype=np.int64)
+        self._last_target = np.zeros((nworld, 7), dtype=np.float32)
+        self._task_arrays = None
         self._gpu = None
         self._graph = None
         self._graph_ready = False
@@ -210,9 +221,11 @@ class TimedMjWarpEnv:
             data=env._data,
             tick=wp.zeros(1, dtype=wp.int32, device=device),
             alive=wp.ones(nworld, dtype=wp.int32, device=device),
-            pending_start=wp.full(nworld, -1, dtype=wp.int32, device=device),
-            pending_len=wp.zeros(nworld, dtype=wp.int32, device=device),
-            pending_targets=wp.zeros((nworld, h, 7), dtype=wp.float32, device=device),
+            pending_seq=wp.full((nworld, self.pending_slots), -1, dtype=wp.int32, device=device),
+            pending_start=wp.zeros((nworld, self.pending_slots), dtype=wp.int32, device=device),
+            pending_len=wp.zeros((nworld, self.pending_slots), dtype=wp.int32, device=device),
+            pending_targets=wp.zeros((nworld, self.pending_slots, h, 7), dtype=wp.float32, device=device),
+            active_seq=wp.zeros(nworld, dtype=wp.int32, device=device),
             active_start=wp.zeros(nworld, dtype=wp.int32, device=device),
             active_len=wp.zeros(nworld, dtype=wp.int32, device=device),
             active_targets=wp.zeros((nworld, h, 7), dtype=wp.float32, device=device),
@@ -263,7 +276,7 @@ class TimedMjWarpEnv:
         for name, sensor in self.sensors.items():
             for world in world_ids:
                 sensor.draw(world, self.tick, self.horizon_ticks, self.dt, self.rng)
-            gpu['sensors'][name]['schedule'].assign(np.minimum(sensor.capture, _NEVER).astype(np.int32))
+            gpu['sensors'][name]['schedule'].assign(sensor.capture)
             gpu['sensors'][name]['cursor'].assign(sensor.cursor.astype(np.int32))
             sensor.queue = [_select(events, ~np.isin(events['world'], world_ids)) for events in sensor.queue]
 
@@ -279,11 +292,20 @@ class TimedMjWarpEnv:
         ctrl[np.ix_(world_ids, env._gripper_actuator_ids)] = 255.0 * command[world_ids, 6:7]
         gpu['command'].assign(command)
         env.data.ctrl.assign(ctrl)
-        for key, value in (('pending_start', -1), ('active_len', 0)):
+        self._last_target[world_ids] = command[world_ids]
+        # Chunks submitted in an earlier episode never take effect.
+        self._seq[world_ids] += 1
+        for key, value in (('pending_seq', -1), ('active_seq', self._seq[world_ids]), ('active_len', 0), ('alive', 1)):
             array = gpu[key].numpy()
             array[world_ids] = value
             gpu[key].assign(array)
         gpu['tick'].fill_(self.tick)
+
+    def pause_worlds(self, world_ids):
+        """Stop commanding and sensing the given worlds until they are reset (physics keeps running)."""
+        alive = self._gpu['alive'].numpy()
+        alive[np.asarray(world_ids, dtype=np.int64)] = 0
+        self._gpu['alive'].assign(alive)
 
     # Control.
 
@@ -295,10 +317,14 @@ class TimedMjWarpEnv:
             world_ids: The n worlds to command (default: all).
             delay: Delay in seconds, scalar or (n,); defaults to a sample from `ControlSpec.delay`.
 
-        A later submission replaces a chunk that has not yet taken effect.
+        Chunks wait in per-world pending slots until their start tick. When several have started, the most recently
+        submitted one takes effect and supersedes the older ones, so a chunk with a long delay never interrupts a newer
+        chunk that started earlier.
         """
-        self._ensure_buffers()
-        gpu = self._gpu
+        if self._gpu is None:
+            raise ValueError('Call `reset` before submitting chunks.')
+        gpu, wp = self._gpu, self.env._wp
+        device = self.env.data.qpos.device
         world_ids = np.arange(self.nworld) if world_ids is None else np.asarray(world_ids, dtype=np.int64)
         targets = np.asarray(targets, dtype=np.float32)
         n, h = len(world_ids), targets.shape[1]
@@ -314,15 +340,35 @@ class TimedMjWarpEnv:
 
         if self.control.target_space == 'cartesian':
             targets = self._cartesian_to_joint(world_ids, targets)
-        pending = gpu['pending_targets'].numpy()
+        self._last_target[world_ids] = targets[:, -1]
+
+        # Use a free slot (empty, or superseded by the active chunk); otherwise overwrite the oldest pending chunk.
+        seq = gpu['pending_seq'].numpy()
+        active_seq = gpu['active_seq'].numpy()
         pending_start = gpu['pending_start'].numpy()
         pending_len = gpu['pending_len'].numpy()
-        pending[world_ids, :h] = targets
-        pending_start[world_ids] = start
-        pending_len[world_ids] = h
-        gpu['pending_targets'].assign(pending)
+        rows = seq[world_ids]
+        free = (rows < 0) | (rows <= active_seq[world_ids, None])
+        slots = np.where(free.any(axis=1), free.argmax(axis=1), rows.argmin(axis=1))
+        self.overwritten_chunks += int((~free.any(axis=1)).sum())
+        self._seq[world_ids] += 1
+        seq[world_ids, slots] = self._seq[world_ids]
+        pending_start[world_ids, slots] = start
+        pending_len[world_ids, slots] = h
+        gpu['pending_seq'].assign(seq)
         gpu['pending_start'].assign(pending_start)
         gpu['pending_len'].assign(pending_len)
+        wp.launch(
+            timing_kernels.write_pending,
+            dim=n,
+            inputs=[
+                wp.array(world_ids.astype(np.int32), dtype=wp.int32, device=device),
+                wp.array(slots.astype(np.int32), dtype=wp.int32, device=device),
+                wp.array(targets, dtype=wp.float32, device=device),
+                gpu['pending_targets'],
+            ],
+            device=device,
+        )
         return (start - self.start_tick[world_ids]) * self.dt
 
     def _cartesian_to_joint(self, world_ids, targets):
@@ -340,10 +386,9 @@ class TimedMjWarpEnv:
             timing_kernels.cartesian_chunk_to_joint,
             dim=nworld,
             inputs=[
-                env.data.qpos,
+                wp.array(self._last_target[:, :6], dtype=wp.float32, device=device),
                 wp.array(full, dtype=wp.float32, device=device),
                 wp.array(lengths, dtype=wp.int32, device=device),
-                env._ik_arm_qpos_ids,
                 wp.array(cpu.model.actuator_ctrlrange[cpu._arm_actuator_ids], dtype=wp.float32, device=device),
                 wp.vec3(*cpu._workspace_bounds[0]),
                 wp.vec3(*cpu._workspace_bounds[1]),
@@ -364,6 +409,7 @@ class TimedMjWarpEnv:
         data = env.data
         for sensor in gpu['sensors'].values():
             sensor['count'].zero_()
+        env._before_control_physics()
         for _ in range(self.window_ticks):
             wp.launch(
                 timing_kernels.apply_chunk_control,
@@ -371,9 +417,11 @@ class TimedMjWarpEnv:
                 inputs=[
                     gpu['tick'],
                     gpu['alive'],
+                    gpu['pending_seq'],
                     gpu['pending_start'],
                     gpu['pending_len'],
                     gpu['pending_targets'],
+                    gpu['active_seq'],
                     gpu['active_start'],
                     gpu['active_len'],
                     gpu['active_targets'],
@@ -419,9 +467,13 @@ class TimedMjWarpEnv:
                     device=device,
                 )
         env._mjw.rne_postconstraint(env._model, data)
+        env._after_control_physics()
 
     def _run_window(self):
         env, wp = self.env, self.env._wp
+        if any(sensor.spec.camera is not None for sensor in self.sensors.values()):
+            # State-dependent colors (e.g., button states) change only between windows.
+            self._task_arrays = env._get_task_arrays()
         if self._graph is not None:
             wp.capture_launch(self._graph)
         elif env._use_cuda_graph and self._graph_ready:
@@ -442,7 +494,8 @@ class TimedMjWarpEnv:
             arrival_time (s, episode time), qpos, qvel, command (the 7-d joint command at the capture tick), and pixels
             (uint8, H x W x 3) for cameras. Also 'success': (nworld,) bool, whether each world's task is solved now.
         """
-        self._ensure_buffers()
+        if self._gpu is None:
+            raise ValueError('Call `reset` before advancing.')
         windows = _ticks(duration, self.dt) // self.window_ticks
         if windows * self.window_ticks != _ticks(duration, self.dt):
             raise ValueError(f'Duration {duration} s is not a multiple of the window {self.window_ticks * self.dt} s.')
@@ -456,7 +509,6 @@ class TimedMjWarpEnv:
     def _collect(self):
         env = self.env
         env._wp.synchronize()
-        arrays = None
         for name, sensor in self.sensors.items():
             buffers = self._gpu['sensors'][name]
             count = buffers['count'].numpy().astype(np.int64)
@@ -471,16 +523,16 @@ class TimedMjWarpEnv:
                 world=world,
                 episode=self.episode[world].copy(),
                 capture_tick=buffers['tick'].numpy()[world, slot].astype(np.int64),
-                arrival_tick=sensor.arrival[world, index],
+                arrival_tick=sensor.arrival[world, index].astype(np.int64),
                 qpos=buffers['qpos'].numpy()[world, slot],
                 qvel=buffers['qvel'].numpy()[world, slot],
                 command=buffers['command'].numpy()[world, slot],
             )
             if sensor.spec.camera is not None:
-                if arrays is None:
-                    arrays = env._get_arrays()
                 mocap = (buffers['mocap_pos'].numpy()[world, slot], buffers['mocap_quat'].numpy()[world, slot])
-                events['pixels'] = self._render_frames(sensor.spec.camera, world, events['qpos'], mocap, arrays)
+                events['pixels'] = self._render_frames(
+                    sensor.spec.camera, world, events['qpos'], mocap, self._task_arrays
+                )
             sensor.queue.append(events)
 
     def _render_frames(self, camera, world, qpos, mocap, arrays):
@@ -526,14 +578,18 @@ class TimedMjWarpEnv:
             frames[begin : begin + n] = render['pixels'].numpy()[:n]
         return frames
 
-    def _deliver(self):
+    def flush(self):
+        """Return all captured samples that have not been delivered yet, regardless of their arrival time."""
+        return self._deliver(everything=True)
+
+    def _deliver(self, everything=False):
         delivered = {}
         for name, sensor in self.sensors.items():
             events = _concat(sensor.queue)
             if events is None:
                 delivered[name] = None
                 continue
-            ready = events['arrival_tick'] <= self.tick
+            ready = (events['arrival_tick'] <= self.tick) | everything
             sensor.queue = [_select(events, ~ready)] if not np.all(ready) else []
             events = _select(events, ready)
             start = self.start_tick[events['world']]

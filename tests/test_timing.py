@@ -131,3 +131,63 @@ def test_reset_worlds_restarts_episode_clock(cuda):
     assert np.all(world2['capture_time'] <= 0.01 + 1e-9)
     assert np.all(_stream(events, 0)['capture_time'] > 0.05)
     np.testing.assert_allclose(timed.episode_time([0, 2]), [0.16, 0.06])
+
+
+def test_chunks_longer_delay_than_query_period(cuda):
+    env, timed = _make(control=ControlSpec(stride=0.01, delay=0.05))
+    timed.reset(seed=0)
+    qpos = env.data.qpos.numpy()[:, env._arm_qpos_ids]
+    gripper = env.data.qpos.numpy()[:, env._gripper_opening_joint_id] / 0.8
+    base = np.concatenate([qpos, gripper[:, None]], axis=1)[:, None].astype(np.float32)
+    commands, times = [], []
+    for i in range(10):
+        targets = base.copy()
+        targets[:, :, 0] += 0.01 * (i + 1)
+        timed.submit(targets)
+        events = _stream(timed.advance(0.02)['proprio'], 0)
+        commands.append(events['command'][:, 0] - qpos[0, 0])
+        times.append(events['capture_time'])
+    command, t = np.concatenate(commands), np.concatenate(times)
+    # Chunk i is submitted at 20i ms and takes effect at 20i + 50 ms, reaching its target one stride later.
+    for i in range(7):
+        np.testing.assert_allclose(command[np.argmin(np.abs(t - (0.02 * i + 0.06)))], 0.01 * (i + 1), atol=1e-6)
+
+
+def test_newer_chunk_supersedes_older_pending_chunk(cuda):
+    env, timed = _make(control=ControlSpec(stride=0.01))
+    timed.reset(seed=0)
+    qpos = env.data.qpos.numpy()[:, env._arm_qpos_ids]
+    gripper = env.data.qpos.numpy()[:, env._gripper_opening_joint_id] / 0.8
+    base = np.concatenate([qpos, gripper[:, None]], axis=1)[:, None].astype(np.float32)
+    old, new = base.copy(), base.copy()
+    old[:, :, 0] += 0.05
+    new[:, :, 0] += 0.02
+    timed.submit(old, delay=0.06)
+    timed.advance(0.02)
+    timed.submit(new, delay=0.01)
+    events = _stream(timed.advance(0.08)['proprio'], 0)
+    command = events['command'][:, 0] - qpos[0, 0]
+    # The newer chunk takes effect at 30 ms; the older one, due at 60 ms, never does.
+    np.testing.assert_allclose(command[-1], 0.02, atol=1e-6)
+    np.testing.assert_allclose(np.max(command), 0.02, atol=1e-6)
+
+
+def test_switch_buttons_toggle(cuda):
+    from ocbench.mjwarp.controllers.switch import SwitchMjWarpController
+
+    env, timed = _make('switch-3x3-task1-v0', control=ControlSpec(stride=0.02, max_chunk_len=1))
+    timed.reset(seed=0)
+    controller = SwitchMjWarpController(env, seed=0, max_steps=10**6)
+    controller.reset()
+    initial = env._gpu_button_states.numpy().copy()
+    for _ in range(300):
+        action = env.ee_target_arrays_to_joint_actions_gpu(*controller.make_targets()).numpy()
+        action = np.clip(action, -1.0, 1.0) * env.cpu_env._joint_action_delta
+        qpos = env.data.qpos.numpy()
+        arm = qpos[:, env._arm_qpos_ids] + action[:, :6]
+        gripper = np.clip(qpos[:, env._gripper_opening_joint_id] / 0.8 + action[:, 6], 0.0, 1.0)
+        timed.submit(np.concatenate([arm, gripper[:, None]], axis=1)[:, None])
+        timed.advance(0.02)
+        if np.any(env._gpu_button_states.numpy() != initial):
+            break
+    assert np.any(env._gpu_button_states.numpy() != initial)

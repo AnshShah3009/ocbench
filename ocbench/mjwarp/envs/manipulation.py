@@ -295,10 +295,18 @@ class ManipulationMjWarpEnv:
         info['healthy'] = self._healthy.copy()
         return ob, info
 
+    def _before_control_physics(self):
+        """Launch task logic that runs before the physics substeps of a control step."""
+
+    def _after_control_physics(self):
+        """Launch task logic that runs after the physics substeps of a control step."""
+
     def _launch_mjwarp_control_step_sequence(self):
+        self._before_control_physics()
         for _ in range(self._cpu_env._n_steps):
             self._mjw.step(self._model, self._data)
         self._mjw.rne_postconstraint(self._model, self._data)
+        self._after_control_physics()
 
     def _run_mjwarp_control_step(self):
         if self._use_cuda_graph and self._step_graph is not None:

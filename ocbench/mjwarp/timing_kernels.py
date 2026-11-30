@@ -18,12 +18,29 @@ def increment_tick(tick: wp.array(dtype=int)):
 
 
 @wp.kernel
+def write_pending(
+    world_ids: wp.array(dtype=int),
+    slots: wp.array(dtype=int),
+    targets: wp.array3d[float],
+    pending_targets: wp.array4d[float],
+):
+    """Copy submitted chunks into their pending slots."""
+    i = wp.tid()
+    world, slot = world_ids[i], slots[i]
+    for k in range(targets.shape[1]):
+        for j in range(7):
+            pending_targets[world, slot, k, j] = targets[i, k, j]
+
+
+@wp.kernel
 def apply_chunk_control(
     tick: wp.array(dtype=int),
     alive: wp.array(dtype=int),
-    pending_start: wp.array(dtype=int),
-    pending_len: wp.array(dtype=int),
-    pending_targets: wp.array3d[float],
+    pending_seq: wp.array2d[int],
+    pending_start: wp.array2d[int],
+    pending_len: wp.array2d[int],
+    pending_targets: wp.array4d[float],
+    active_seq: wp.array(dtype=int),
     active_start: wp.array(dtype=int),
     active_len: wp.array(dtype=int),
     active_targets: wp.array3d[float],
@@ -40,25 +57,36 @@ def apply_chunk_control(
 ):
     """Write the joint command for the physics step that starts at `tick`.
 
-    Target k of a chunk starting at tick s is reached at tick s + (k + 1) * stride. With linear interpolation the
-    command moves from the previous target (or the command when the chunk took effect) to target k over that stride;
-    with hold it jumps to target k at s + k * stride. After the last target the command holds it.
+    Of the pending chunks whose start tick has come, the most recently submitted one takes effect if it is newer than
+    the active chunk; it supersedes every older pending chunk. Target k of a chunk starting at tick s is reached at tick
+    s + (k + 1) * stride. With linear interpolation the command moves from the previous target (or the command when the
+    chunk took effect) to target k over that stride; with hold it jumps to target k at s + k * stride. After the last
+    target the command holds it.
     """
     world = wp.tid()
     if alive[world] == 0:
         return
     t = tick[0]
 
-    if pending_start[world] >= 0 and t >= pending_start[world]:
-        n = pending_len[world]
+    best = int(-1)
+    best_seq = int(active_seq[world])
+    for p in range(pending_seq.shape[1]):
+        if pending_seq[world, p] > best_seq and pending_start[world, p] <= t:
+            best = p
+            best_seq = pending_seq[world, p]
+    if best >= 0:
+        n = pending_len[world, best]
         for k in range(n):
             for j in range(7):
-                active_targets[world, k, j] = pending_targets[world, k, j]
+                active_targets[world, k, j] = pending_targets[world, best, k, j]
         for j in range(7):
             anchor[world, j] = command[world, j]
-        active_start[world] = pending_start[world]
+        active_seq[world] = best_seq
+        active_start[world] = pending_start[world, best]
         active_len[world] = n
-        pending_start[world] = -1
+        for p in range(pending_seq.shape[1]):
+            if pending_seq[world, p] <= best_seq:
+                pending_seq[world, p] = -1
 
     n = active_len[world]
     if n == 0:
@@ -131,10 +159,9 @@ def record_samples(
 
 @wp.kernel
 def cartesian_chunk_to_joint(
-    qpos: wp.array2d[float],
+    start: wp.array2d[float],
     targets: wp.array3d[float],
     lengths: wp.array(dtype=int),
-    arm_qpos_ids: wp.array(dtype=int),
     limits: wp.array2d[float],
     workspace_low: wp.vec3,
     workspace_high: wp.vec3,
@@ -145,13 +172,13 @@ def cartesian_chunk_to_joint(
 ):
     """Map absolute pinch poses (x, y, z, yaw, gripper) to joint targets with the analytic IK.
 
-    Each target's IK branch is the one nearest the previous target's solution, starting from the measured arm pose.
-    Unreachable targets keep the previous solution and set `no_solution`.
+    Each target's IK branch is the one nearest the previous target's solution, starting from `start` (the joint target
+    the arm is last commanded to reach). Unreachable targets keep the previous solution and set `no_solution`.
     """
     world = wp.tid()
     reference, low, high = vec6(), vec6(), vec6()
     for j in range(6):
-        reference[j] = qpos[world, arm_qpos_ids[j]]
+        reference[j] = start[world, j]
         low[j] = limits[j, 0]
         high[j] = limits[j, 1]
     for k in range(lengths[world]):

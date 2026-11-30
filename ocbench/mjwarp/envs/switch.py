@@ -156,7 +156,7 @@ class SwitchMjWarpEnv(ManipulationMjWarpEnv):
         self._mjw.forward(self._model, self._data)
         self._solve_reset_arm_ik_gpu()
 
-    def _launch_mjwarp_control_step_sequence(self):
+    def _before_control_physics(self):
         device = self._data.qpos.device
         self._wp.launch(
             self._kernels.store_button_qpos_and_states,
@@ -171,9 +171,9 @@ class SwitchMjWarpEnv(ManipulationMjWarpEnv):
             ],
             device=device,
         )
-        for _ in range(self._cpu_env._n_steps):
-            self._mjw.step(self._model, self._data)
-        self._mjw.rne_postconstraint(self._model, self._data)
+
+    def _after_control_physics(self):
+        device = self._data.qpos.device
         self._wp.launch(
             self._kernels.update_switch_button_states,
             dim=self._nworld,
