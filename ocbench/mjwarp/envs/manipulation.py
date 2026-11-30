@@ -67,7 +67,7 @@ class ManipulationMjWarpEnv:
         self._gpu_gripper_actuator_ids = None
         self._gpu_arm_ctrl_low = None
         self._gpu_arm_ctrl_high = None
-        self.renderer = 'cpu'  # Pixel observation renderer: 'cpu' (MuJoCo) or 'mjwarp' (MJWarp batch renderer).
+        self.renderer = 'mujoco'  # Pixel observation renderer: 'mujoco' (one world per call) or 'mjwarp' (batched).
         self.render_shadows = True  # Shadows for the MJWarp renderer; disabling them is faster.
         self._render_context = None
         self._render_pixels = None
