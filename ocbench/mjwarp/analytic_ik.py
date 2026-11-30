@@ -124,6 +124,13 @@ def solve_ik(pos: wp.vec3, rotation: wp.mat33, reference: vec6, low: vec6, high:
     return best, no_solution
 
 
+@wp.func
+def _attach_pose(pos: wp.vec3, yaw: float, pinch_to_attach_pos: wp.vec3, pinch_to_attach_rot: wp.mat33):
+    c, s = wp.cos(yaw), wp.sin(yaw)
+    down = wp.mat33(c, s, 0.0, s, -c, 0.0, 0.0, 0.0, -1.0)
+    return pos + down * pinch_to_attach_pos, down * pinch_to_attach_rot
+
+
 @wp.kernel
 def cartesian_actions(
     qpos: wp.array2d[float],
@@ -139,8 +146,13 @@ def cartesian_actions(
     ee_delta: wp.array(dtype=float),
     joint_delta: wp.array(dtype=float),
     limits: wp.array2d[float],
+    target_pos: wp.array(dtype=wp.vec3),
+    target_yaw: wp.array(dtype=float),
+    target_valid: wp.array(dtype=int),
     joint_actions: wp.array2d[float],
     no_solution: wp.array(dtype=int),
+    next_target_pos: wp.array(dtype=wp.vec3),
+    next_target_yaw: wp.array(dtype=float),
 ):
     world = wp.tid()
     finite = bool(True)
@@ -150,26 +162,74 @@ def cartesian_actions(
     for i in range(7):
         joint_actions[world, i] = 0.0
     no_solution[world] = 1
+
+    # Commanded pinch pose: the previous target, re-anchored to the measured pose when it is unset or more than two
+    # steps away (e.g., the arm is blocked).
+    measured_pos = site_xpos[world, pinch_site_id]
+    rot = site_xmat[world, pinch_site_id]
+    measured_yaw = wp.atan2(rot[1, 0], rot[0, 0])
+    base_pos = wp.vec3(measured_pos)
+    base_yaw = float(measured_yaw)
+    if target_valid[world] != 0:
+        offset = target_pos[world] - measured_pos
+        yaw_offset = _wrap_pi(target_yaw[world] - measured_yaw)
+        near = wp.abs(yaw_offset) <= 2.0 * ee_delta[3]
+        for i in range(3):
+            if wp.abs(offset[i]) > 2.0 * ee_delta[i]:
+                near = False
+        if near:
+            base_pos = target_pos[world]
+            base_yaw = measured_yaw + yaw_offset
+    next_target_pos[world] = base_pos
+    next_target_yaw[world] = base_yaw
+
     if finite:
         delta = wp.vec3(
             wp.clamp(actions[world, 0], -1.0, 1.0) * ee_delta[0],
             wp.clamp(actions[world, 1], -1.0, 1.0) * ee_delta[1],
             wp.clamp(actions[world, 2], -1.0, 1.0) * ee_delta[2],
         )
-        pos = _clamp_vec3(site_xpos[world, pinch_site_id] + delta, workspace_low, workspace_high)
-        rot = site_xmat[world, pinch_site_id]
-        yaw = wp.atan2(rot[1, 0], rot[0, 0]) + wp.clamp(actions[world, 3], -1.0, 1.0) * ee_delta[3]
-        c, s = wp.cos(yaw), wp.sin(yaw)
-        down = wp.mat33(c, s, 0.0, s, -c, 0.0, 0.0, 0.0, -1.0)
-        attach_pos = pos + down * pinch_to_attach_pos
-        attach_rot = down * pinch_to_attach_rot
+        goal_pos = _clamp_vec3(base_pos + delta, workspace_low, workspace_high)
+        goal_yaw = base_yaw + wp.clamp(actions[world, 3], -1.0, 1.0) * ee_delta[3]
         reference, low, high = vec6(), vec6(), vec6()
         for joint in range(6):
             reference[joint] = qpos[world, arm_qpos_ids[joint]]
             low[joint] = limits[joint, 0]
             high[joint] = limits[joint, 1]
-        target, failed = solve_ik(attach_pos, attach_rot, reference, low, high)
+        attach_pos, attach_rot = _attach_pose(goal_pos, goal_yaw, pinch_to_attach_pos, pinch_to_attach_rot)
+        solution, failed = solve_ik(attach_pos, attach_rot, reference, low, high)
+        target = vec6(solution)
+        reached_pos = wp.vec3(goal_pos)
+        reached_yaw = float(goal_yaw)
+        if failed != 0:
+            # Move as far toward an unreachable goal as IK allows, instead of holding the arm.
+            target = vec6(reference)
+            reached_pos = wp.vec3(base_pos)
+            reached_yaw = float(base_yaw)
+            found = int(0)
+            lo, hi = float(0.0), float(1.0)
+            for _ in range(8):
+                t = 0.5 * (lo + hi)
+                pos = base_pos + t * (goal_pos - base_pos)
+                yaw = base_yaw + t * (goal_yaw - base_yaw)
+                attach_pos, attach_rot = _attach_pose(pos, yaw, pinch_to_attach_pos, pinch_to_attach_rot)
+                solution, step_failed = solve_ik(attach_pos, attach_rot, reference, low, high)
+                if step_failed == 0:
+                    lo = t
+                    target = vec6(solution)
+                    reached_pos = wp.vec3(pos)
+                    reached_yaw = float(yaw)
+                    found = 1
+                else:
+                    hi = t
+            if found == 0:
+                attach_pos, attach_rot = _attach_pose(base_pos, base_yaw, pinch_to_attach_pos, pinch_to_attach_rot)
+                solution, step_failed = solve_ik(attach_pos, attach_rot, reference, low, high)
+                if step_failed == 0:
+                    target = vec6(solution)
         no_solution[world] = failed
+        next_target_pos[world] = reached_pos
+        next_target_yaw[world] = reached_yaw
         for joint in range(6):
             joint_actions[world, joint] = wp.clamp((target[joint] - reference[joint]) / joint_delta[joint], -1.0, 1.0)
         joint_actions[world, 6] = wp.clamp(actions[world, 4], -1.0, 1.0) * ee_delta[4] / joint_delta[6]

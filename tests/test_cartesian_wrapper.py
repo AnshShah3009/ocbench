@@ -47,7 +47,7 @@ def test_failure_holds_arm_and_preserves_gripper(env):
 
 
 @pytest.mark.parametrize(
-    'axis, bound, direction', [(0, 0.10, -1), (0, 0.75, 1), (1, -0.65, -1), (1, 0.65, 1), (2, 0.0, -1), (2, 0.45, 1)]
+    'axis, bound, direction', [(0, 0.10, -1), (0, 0.75, 1), (1, -0.65, -1), (1, 0.65, 1), (2, 0.02, -1), (2, 0.45, 1)]
 )
 @pytest.mark.parametrize('workspace_scale', [1.0, 0.8])
 def test_workspace_clips_pinch_target(env, monkeypatch, axis, bound, direction, workspace_scale):
@@ -111,3 +111,30 @@ def test_uninitialized_cpu_environment():
 
     with CartesianActionWrapper(BlockEnv()) as env, pytest.raises(ValueError, match='reset'):
         env.action(np.zeros(5))
+
+
+def test_zero_action_holds_arm(env):
+    base = env.unwrapped
+    start = base.data.site_xpos[base._pinch_site_id].copy()
+    for _ in range(200):
+        env.step(np.zeros(5))
+    # Only the steady-state droop of the gravity-uncompensated position controller remains (it used to sink ~0.2 m).
+    np.testing.assert_allclose(base.data.site_xpos[base._pinch_site_id], start, atol=1e-2)
+
+
+def test_unreachable_target_moves_partway():
+    with CartesianActionWrapper(ocbench.make('block-cpu-lite-single-task1-v0')) as env:
+        env.reset(seed=0)
+        base = env.unwrapped
+        start_y = base.data.site_xpos[base._pinch_site_id][1]
+        flagged = False
+        for _ in range(20):
+            flagged |= env.step(np.array([1.0, 1.0, 0.0, 0.0, 0.0]))[-1]['ik_no_solution']
+        assert flagged
+        # The arm keeps moving toward the unreachable corner instead of freezing.
+        assert base.data.site_xpos[base._pinch_site_id][1] > start_y + 0.3
+
+
+def test_action_has_no_side_effects(env):
+    action = np.array([1.0, 0.0, 0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(env.action(action), env.action(action))

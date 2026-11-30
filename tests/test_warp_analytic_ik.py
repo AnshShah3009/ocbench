@@ -153,3 +153,24 @@ def test_mjwarp_physics_integration():
         assert result.shape == (2,)
     finally:
         wrapper.close()
+
+
+def test_mjwarp_commanded_pose_and_buffers():
+    pytest.importorskip('mujoco_warp')
+    if not wp.is_cuda_available():
+        pytest.skip('MJWarp physics requires CUDA')
+    wrapper = MjWarpCartesianActionWrapper(ocbench.make('block-single-task1-v0', nworld=2, use_cuda_graph=False))
+    try:
+        wrapper.reset(seed=0)
+        pinch = wrapper.cpu_env._pinch_site_id
+        start = wrapper.data.site_xpos.numpy()[:, pinch].copy()
+        wrapper.action(np.zeros(5))
+        buffer = wrapper._joint_actions
+        for _ in range(100):
+            wrapper.step(np.zeros((2, 5)))
+        np.testing.assert_allclose(wrapper.data.site_xpos.numpy()[:, pinch], start, atol=1e-2)
+        wrapper.reset_worlds([1], seeds=np.array([42], dtype=np.uint32))
+        assert wrapper._joint_actions is buffer
+        assert wrapper._target_valid.numpy().tolist() == [1, 0]
+    finally:
+        wrapper.close()
