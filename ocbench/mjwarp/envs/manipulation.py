@@ -692,6 +692,38 @@ class ManipulationMjWarpEnv:
         """Return per-world (geom_rgba, mat_rgba) for state-dependent colors, or None to use the model colors."""
         return None, None
 
+    def _create_render_context(self, nworld, camera_ids):
+        wp = self._wp
+        cpu_env = self._cpu_env
+        device = self._data.qpos.device
+        rc = self._mjw.create_render_context(
+            cpu_env.model,
+            nworld=nworld,
+            cam_res=(cpu_env._render_width, cpu_env._render_height),
+            render_rgb=True,
+            render_depth=False,
+            cam_active=camera_ids,
+            use_shadows=self.render_shadows,
+            render_skybox=True,
+            use_fast_math=False,  # Fast math renders some mesh pixels black.
+        )
+        # Match MuJoCo's OpenGL renderer:
+        # - Start rays at the near plane, so nearby geoms (e.g., arm links close to the wrist camera) are clipped.
+        #   This uses the per-ray origin offset that mujoco_warp applies when `has_orthographic_camera` is set; it
+        #   must be set before the first `render` call, which builds the render kernel.
+        rays = rc.ray.numpy()
+        rc.ray_offset = wp.array(rays * (rc.znear / -rays[:, 2:]), dtype=wp.vec3, device=device)
+        rc.has_orthographic_camera = True
+        # - OpenGL ignores spot cutoffs in (90, 180), which makes such spotlights point lights.
+        cutoff = self._model.light_cutoff.numpy()
+        exponent = self._model.light_exponent.numpy()
+        point_lights = (cutoff > 90) & (cutoff < 180)
+        cutoff[point_lights] = 180.0
+        exponent[point_lights] = 0.0
+        self._model.light_cutoff = wp.array(cutoff, dtype=float, device=device)
+        self._model.light_exponent = wp.array(exponent, dtype=float, device=device)
+        return rc
+
     def _render_pixels_mjwarp(self, arrays):
         wp = self._wp
         cpu_env = self._cpu_env
@@ -700,32 +732,7 @@ class ManipulationMjWarpEnv:
         device = self._data.qpos.device
         if self._render_context is None:
             camera_ids = [cpu_env.model.camera(camera).id for camera in cameras]
-            rc = self._mjw.create_render_context(
-                cpu_env.model,
-                nworld=self._nworld,
-                cam_res=(width, height),
-                render_rgb=True,
-                render_depth=False,
-                cam_active=camera_ids,
-                use_shadows=self.render_shadows,
-                render_skybox=True,
-                use_fast_math=False,  # Fast math renders some mesh pixels black.
-            )
-            # Match MuJoCo's OpenGL renderer:
-            # - Start rays at the near plane, so nearby geoms (e.g., arm links close to the wrist camera) are clipped.
-            #   This uses the per-ray origin offset that mujoco_warp applies when `has_orthographic_camera` is set; it
-            #   must be set before the first `render` call, which builds the render kernel.
-            rays = rc.ray.numpy()
-            rc.ray_offset = wp.array(rays * (rc.znear / -rays[:, 2:]), dtype=wp.vec3, device=device)
-            rc.has_orthographic_camera = True
-            # - OpenGL ignores spot cutoffs in (90, 180), which makes such spotlights point lights.
-            cutoff = self._model.light_cutoff.numpy()
-            exponent = self._model.light_exponent.numpy()
-            point_lights = (cutoff > 90) & (cutoff < 180)
-            cutoff[point_lights] = 180.0
-            exponent[point_lights] = 0.0
-            self._model.light_cutoff = wp.array(cutoff, dtype=float, device=device)
-            self._model.light_exponent = wp.array(exponent, dtype=float, device=device)
+            rc = self._create_render_context(self._nworld, camera_ids)
             self._render_context = rc
             self._render_pixels = wp.empty(
                 (self._nworld * len(cameras), height, width, 3), dtype=wp.uint8, device=device

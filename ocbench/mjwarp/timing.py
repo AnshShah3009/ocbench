@@ -1,0 +1,555 @@
+"""Irregular-time sensing and delayed, chunked position control for MJWarp manipulation environments.
+
+`TimedMjWarpEnv` advances physics one tick (the physics timestep, e.g. 1 ms) at a time. Each sensor has its own rate,
+capture-time jitter, delivery latency, and dropout, drawn independently per world, so every sample carries the exact
+tick at which its state was captured and the tick at which a policy may see it. Captures happen inside the CUDA-graphed
+physics loop: each one snapshots the world's state, and camera frames are rendered afterwards from these snapshots in
+fixed-size batches. Images and proprioception therefore match the physics state at the capture tick exactly.
+
+The policy commands equally strided absolute position targets in chunks. A chunk takes effect after a delay (e.g.,
+inference latency); until then the world keeps executing its previous chunk.
+
+Example:
+    env = ocbench.make('visual-block-double-task1-v0', nworld=256, physics_timestep=0.001)
+    timed = TimedMjWarpEnv(
+        env,
+        sensors={
+            'proprio': SensorSpec(rate_hz=500.0, jitter=0.0002, latency=0.002),
+            'front': SensorSpec(rate_hz=30.0, jitter=0.002, latency=(0.02, 0.06), dropout=0.02, camera='front'),
+        },
+        control=ControlSpec(target_space='joint', stride=0.02, delay=(0.03, 0.1)),
+    )
+    events = timed.reset(seed=0)
+    while ...:
+        events = timed.advance(0.1)  # Samples delivered by now, with capture and arrival times.
+        timed.submit(policy(events))  # (nworld, chunk_len, 7) joint targets, starting after the sampled delay.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import Optional, Union
+
+import numpy as np
+
+from ocbench.mjwarp import timing_kernels
+
+Range = Union[float, tuple]
+_NEVER = np.iinfo(np.int32).max
+
+
+@dataclasses.dataclass(frozen=True)
+class SensorSpec:
+    """Timing of one sensor stream.
+
+    Ranges (low, high) are sampled uniformly per world and episode; floats are fixed.
+
+    Attributes:
+        rate_hz: Nominal sampling rate.
+        jitter: Standard deviation (s) of each capture time around the nominal grid, truncated at 0.45 periods.
+        clock_drift: Standard deviation of the per-episode relative error of the sensor clock rate.
+        latency: Mean delay (s) between capture and delivery to the policy.
+        latency_jitter: Standard deviation (s) of each sample's latency around the mean (latency stays >= 0).
+        dropout: Probability that a sample is never captured or delivered.
+        camera: MuJoCo camera name. None records proprioception (qpos, qvel, and the joint command) only.
+    """
+
+    rate_hz: Range
+    jitter: float = 0.0
+    clock_drift: float = 0.0
+    latency: Range = 0.0
+    latency_jitter: float = 0.0
+    dropout: float = 0.0
+    camera: Optional[str] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ControlSpec:
+    """Chunked position control.
+
+    Attributes:
+        target_space: 'joint' for (6 arm joint positions, gripper opening in [0, 1]) targets, or 'cartesian' for
+            absolute pinch poses (x, y, z, yaw, gripper opening), mapped to joints with the analytic UR5e IK.
+        stride: Time (s) between consecutive targets of a chunk; a multiple of the physics timestep.
+        max_chunk_len: Maximum number of targets per chunk.
+        delay: Delay (s) between submitting a chunk and its first tick; a range is sampled per world and submission.
+        interpolation: 'linear' moves to each target over one stride; 'hold' applies each target for one stride.
+    """
+
+    target_space: str = 'joint'
+    stride: float = 0.02
+    max_chunk_len: int = 16
+    delay: Range = 0.0
+    interpolation: str = 'linear'
+
+
+def _sample(value, rng, size):
+    if isinstance(value, (tuple, list)):
+        return rng.uniform(value[0], value[1], size)
+    return np.full(size, float(value))
+
+
+def _upper(value):
+    return float(max(value)) if isinstance(value, (tuple, list)) else float(value)
+
+
+def _ticks(seconds, dt):
+    ticks = np.rint(np.asarray(seconds) / dt).astype(np.int64)
+    if not np.allclose(ticks * dt, seconds, rtol=0.0, atol=1e-9):
+        raise ValueError(f'{seconds} s is not a multiple of the physics timestep {dt} s.')
+    return ticks
+
+
+class _Sensor:
+    def __init__(self, name, spec, nworld, horizon, window_ticks, dt):
+        self.name = name
+        self.spec = spec
+        max_rate = _upper(spec.rate_hz) * (1.0 + 5.0 * spec.clock_drift)
+        self.length = int(np.ceil(horizon * max_rate)) + 4
+        self.capacity = int(np.ceil(window_ticks * dt * max_rate)) + 2
+        self.capture = np.full((nworld, self.length), _NEVER, dtype=np.int64)
+        self.arrival = np.full((nworld, self.length), _NEVER, dtype=np.int64)
+        self.cursor = np.zeros(nworld, dtype=np.int64)
+        self.dropped = np.zeros(nworld, dtype=np.int64)
+        self.queue = []
+
+    def draw(self, world, start_tick, horizon_ticks, dt, rng):
+        spec = self.spec
+        rate = _sample(spec.rate_hz, rng, 1)[0]
+        period = (1.0 + spec.clock_drift * rng.standard_normal()) / rate
+        n = int(horizon_ticks * dt / period) + 2
+        jitter = np.clip(spec.jitter * rng.standard_normal(n), -0.45 * period, 0.45 * period)
+        times = rng.uniform(0.0, period) + period * np.arange(n) + jitter
+        ticks = start_tick + 1 + np.rint(np.maximum(times, 0.0) / dt).astype(np.int64)
+        ticks = np.unique(ticks[ticks < start_tick + horizon_ticks])
+        latency = _sample(spec.latency, rng, 1)[0] + spec.latency_jitter * rng.standard_normal(len(ticks))
+        arrival = ticks + np.rint(np.maximum(latency, 0.0) / dt).astype(np.int64)
+        keep = rng.random(len(ticks)) >= spec.dropout
+        ticks, arrival = ticks[keep][: self.length], arrival[keep][: self.length]
+        self.capture[world] = _NEVER
+        self.arrival[world] = _NEVER
+        self.capture[world, : len(ticks)] = ticks
+        self.arrival[world, : len(ticks)] = arrival
+        self.cursor[world] = 0
+        self.dropped[world] = int((~keep).sum())
+
+
+class TimedMjWarpEnv:
+    """Multi-rate, jittered, delayed sensing and delayed chunked control on top of a `ManipulationMjWarpEnv`.
+
+    Time advances in windows of `window` seconds (one CUDA graph launch each); policies query and submit between
+    windows. Times returned to the caller are seconds since the start of each world's episode.
+    """
+
+    def __init__(
+        self,
+        env,
+        sensors: dict,
+        control: ControlSpec = ControlSpec(),
+        window: Optional[float] = None,
+        max_episode_time: float = 60.0,
+        render_batch: int = 128,
+        seed: Optional[int] = None,
+    ):
+        from ocbench.mjwarp.envs.manipulation import ManipulationMjWarpEnv
+
+        if not isinstance(env, ManipulationMjWarpEnv):
+            raise TypeError('TimedMjWarpEnv requires an OCBench MJWarp manipulation environment.')
+        if control.target_space not in ('joint', 'cartesian'):
+            raise ValueError(f'Unsupported target space: {control.target_space}.')
+        if control.interpolation not in ('linear', 'hold'):
+            raise ValueError(f'Unsupported interpolation: {control.interpolation}.')
+        self.env = env
+        self.control = control
+        self.dt = float(env.cpu_env.physics_timestep())
+        self.stride_ticks = int(_ticks(control.stride, self.dt))
+        self.window_ticks = int(_ticks(control.stride if window is None else window, self.dt))
+        self.horizon_ticks = int(_ticks(max_episode_time, self.dt))
+        self.render_batch = int(render_batch)
+        self.rng = np.random.default_rng(seed)
+        nworld = env.nworld
+        self.sensors = {
+            name: _Sensor(name, spec, nworld, max_episode_time, self.window_ticks, self.dt)
+            for name, spec in sensors.items()
+        }
+        self.tick = 0
+        self.start_tick = np.zeros(nworld, dtype=np.int64)
+        self.episode = np.zeros(nworld, dtype=np.int64)
+        self.success = np.zeros(nworld, dtype=bool)
+        self._gpu = None
+        self._graph = None
+        self._graph_ready = False
+        self._render = {}
+
+    @property
+    def nworld(self):
+        return self.env.nworld
+
+    @property
+    def target_dim(self):
+        return 7 if self.control.target_space == 'joint' else 5
+
+    def episode_time(self, world_ids=None):
+        ids = slice(None) if world_ids is None else np.asarray(world_ids)
+        return (self.tick - self.start_tick[ids]) * self.dt
+
+    # Buffers.
+
+    def _ensure_buffers(self):
+        env = self.env
+        if self._gpu is not None and self._gpu['data'] is env._data:
+            return
+        env._ensure_ik_buffers()
+        env._ensure_gpu_step_buffers()
+        wp = env._wp
+        device = env.data.qpos.device
+        nworld, h = self.nworld, self.control.max_chunk_len
+        nq, nv = env.cpu_env.model.nq, env.cpu_env.model.nv
+        nmocap = env.data.mocap_pos.shape[1]
+        gpu = dict(
+            data=env._data,
+            tick=wp.zeros(1, dtype=wp.int32, device=device),
+            alive=wp.ones(nworld, dtype=wp.int32, device=device),
+            pending_start=wp.full(nworld, -1, dtype=wp.int32, device=device),
+            pending_len=wp.zeros(nworld, dtype=wp.int32, device=device),
+            pending_targets=wp.zeros((nworld, h, 7), dtype=wp.float32, device=device),
+            active_start=wp.zeros(nworld, dtype=wp.int32, device=device),
+            active_len=wp.zeros(nworld, dtype=wp.int32, device=device),
+            active_targets=wp.zeros((nworld, h, 7), dtype=wp.float32, device=device),
+            anchor=wp.zeros((nworld, 7), dtype=wp.float32, device=device),
+            command=wp.zeros((nworld, 7), dtype=wp.float32, device=device),
+            sensors={},
+        )
+        for name, sensor in self.sensors.items():
+            cap = sensor.capacity
+            gpu['sensors'][name] = dict(
+                schedule=wp.zeros((nworld, sensor.length), dtype=wp.int32, device=device),
+                cursor=wp.zeros(nworld, dtype=wp.int32, device=device),
+                count=wp.zeros(nworld, dtype=wp.int32, device=device),
+                tick=wp.zeros((nworld, cap), dtype=wp.int32, device=device),
+                qpos=wp.zeros((nworld, cap, nq), dtype=wp.float32, device=device),
+                qvel=wp.zeros((nworld, cap, nv), dtype=wp.float32, device=device),
+                command=wp.zeros((nworld, cap, 7), dtype=wp.float32, device=device),
+                mocap_pos=wp.zeros((nworld, cap, max(nmocap, 1)), dtype=wp.vec3, device=device),
+                mocap_quat=wp.zeros((nworld, cap, max(nmocap, 1)), dtype=wp.quat, device=device),
+            )
+        self._gpu = gpu
+        self._graph = None
+        self._graph_ready = False
+
+    # Episodes.
+
+    def reset(self, seed=None, options=None, seeds=None):
+        """Reset all worlds and return the samples delivered at the start (normally none)."""
+        self.env.reset(seed=seed, options=options, seeds=seeds)
+        self._ensure_buffers()
+        self._start_episodes(np.arange(self.nworld))
+        return self._deliver()
+
+    def reset_worlds(self, world_ids, options=None, seeds=None):
+        """Reset the given worlds; their undelivered samples and chunks are dropped."""
+        world_ids = np.asarray(world_ids, dtype=np.int64)
+        if len(world_ids) == 0:
+            return
+        self.env.reset_worlds(world_ids, options=options, seeds=seeds)
+        self._ensure_buffers()
+        self._start_episodes(world_ids)
+
+    def _start_episodes(self, world_ids):
+        gpu = self._gpu
+        self.start_tick[world_ids] = self.tick
+        self.episode[world_ids] += 1
+        self.success[world_ids] = False
+        for name, sensor in self.sensors.items():
+            for world in world_ids:
+                sensor.draw(world, self.tick, self.horizon_ticks, self.dt, self.rng)
+            gpu['sensors'][name]['schedule'].assign(np.minimum(sensor.capture, _NEVER).astype(np.int32))
+            gpu['sensors'][name]['cursor'].assign(sensor.cursor.astype(np.int32))
+            sensor.queue = [_select(events, ~np.isin(events['world'], world_ids)) for events in sensor.queue]
+
+        # Hold the measured pose until the first chunk takes effect.
+        env = self.env
+        qpos = env.data.qpos.numpy()
+        ctrl = env.data.ctrl.numpy()
+        command = gpu['command'].numpy()
+        command[world_ids, :6] = qpos[world_ids][:, env._arm_qpos_ids]
+        command[world_ids, 6] = np.clip(qpos[world_ids, env._gripper_opening_joint_id] / 0.8, 0.0, 1.0)
+        arm = np.clip(command[world_ids, :6], env._arm_ctrlrange[:, 0], env._arm_ctrlrange[:, 1])
+        ctrl[np.ix_(world_ids, env._arm_actuator_ids)] = arm
+        ctrl[np.ix_(world_ids, env._gripper_actuator_ids)] = 255.0 * command[world_ids, 6:7]
+        gpu['command'].assign(command)
+        env.data.ctrl.assign(ctrl)
+        for key, value in (('pending_start', -1), ('active_len', 0)):
+            array = gpu[key].numpy()
+            array[world_ids] = value
+            gpu[key].assign(array)
+        gpu['tick'].fill_(self.tick)
+
+    # Control.
+
+    def submit(self, targets, world_ids=None, delay=None):
+        """Queue a chunk of absolute targets per world; returns each chunk's start time (s, episode time).
+
+        Args:
+            targets: (n, chunk_len, 7) joint targets or (n, chunk_len, 5) Cartesian targets, per `ControlSpec`.
+            world_ids: The n worlds to command (default: all).
+            delay: Delay in seconds, scalar or (n,); defaults to a sample from `ControlSpec.delay`.
+
+        A later submission replaces a chunk that has not yet taken effect.
+        """
+        self._ensure_buffers()
+        gpu = self._gpu
+        world_ids = np.arange(self.nworld) if world_ids is None else np.asarray(world_ids, dtype=np.int64)
+        targets = np.asarray(targets, dtype=np.float32)
+        n, h = len(world_ids), targets.shape[1]
+        if targets.shape != (n, h, self.target_dim) or not 0 < h <= self.control.max_chunk_len:
+            raise ValueError(
+                f'Expected targets of shape ({n}, 1..{self.control.max_chunk_len}, {self.target_dim}), '
+                f'got {targets.shape}.'
+            )
+        if not np.all(np.isfinite(targets)):
+            raise ValueError('Targets must be finite.')
+        delay = _sample(self.control.delay, self.rng, n) if delay is None else np.broadcast_to(delay, (n,))
+        start = self.tick + np.rint(np.maximum(delay, 0.0) / self.dt).astype(np.int64)
+
+        if self.control.target_space == 'cartesian':
+            targets = self._cartesian_to_joint(world_ids, targets)
+        pending = gpu['pending_targets'].numpy()
+        pending_start = gpu['pending_start'].numpy()
+        pending_len = gpu['pending_len'].numpy()
+        pending[world_ids, :h] = targets
+        pending_start[world_ids] = start
+        pending_len[world_ids] = h
+        gpu['pending_targets'].assign(pending)
+        gpu['pending_start'].assign(pending_start)
+        gpu['pending_len'].assign(pending_len)
+        return (start - self.start_tick[world_ids]) * self.dt
+
+    def _cartesian_to_joint(self, world_ids, targets):
+        env, wp = self.env, self.env._wp
+        cpu = env.cpu_env
+        device = env.data.qpos.device
+        nworld, h = self.nworld, targets.shape[1]
+        full = np.zeros((nworld, h, 5), dtype=np.float32)
+        full[world_ids] = targets
+        lengths = np.zeros(nworld, dtype=np.int32)
+        lengths[world_ids] = h
+        joint = wp.zeros((nworld, h, 7), dtype=wp.float32, device=device)
+        self.ik_no_solution = wp.zeros((nworld, h), dtype=wp.int32, device=device)
+        wp.launch(
+            timing_kernels.cartesian_chunk_to_joint,
+            dim=nworld,
+            inputs=[
+                env.data.qpos,
+                wp.array(full, dtype=wp.float32, device=device),
+                wp.array(lengths, dtype=wp.int32, device=device),
+                env._ik_arm_qpos_ids,
+                wp.array(cpu.model.actuator_ctrlrange[cpu._arm_actuator_ids], dtype=wp.float32, device=device),
+                wp.vec3(*cpu._workspace_bounds[0]),
+                wp.vec3(*cpu._workspace_bounds[1]),
+                wp.vec3(*cpu._T_pa.translation()),
+                wp.mat33(cpu._T_pa.rotation().as_matrix()),
+                joint,
+                self.ik_no_solution,
+            ],
+            device=device,
+        )
+        return joint.numpy()[world_ids]
+
+    # Simulation.
+
+    def _launch_window(self):
+        env, gpu, wp = self.env, self._gpu, self.env._wp
+        device = env.data.qpos.device
+        data = env.data
+        for sensor in gpu['sensors'].values():
+            sensor['count'].zero_()
+        for _ in range(self.window_ticks):
+            wp.launch(
+                timing_kernels.apply_chunk_control,
+                dim=self.nworld,
+                inputs=[
+                    gpu['tick'],
+                    gpu['alive'],
+                    gpu['pending_start'],
+                    gpu['pending_len'],
+                    gpu['pending_targets'],
+                    gpu['active_start'],
+                    gpu['active_len'],
+                    gpu['active_targets'],
+                    gpu['anchor'],
+                    gpu['command'],
+                    data.ctrl,
+                    env._gpu_arm_actuator_ids,
+                    env._gpu_gripper_actuator_ids,
+                    env._gpu_arm_ctrl_low,
+                    env._gpu_arm_ctrl_high,
+                    len(env._gripper_actuator_ids),
+                    self.stride_ticks,
+                    timing_kernels.INTERP_LINEAR
+                    if self.control.interpolation == 'linear'
+                    else timing_kernels.INTERP_HOLD,
+                ],
+                device=device,
+            )
+            env._mjw.step(env._model, data)
+            wp.launch(timing_kernels.increment_tick, dim=1, inputs=[gpu['tick']], device=device)
+            for sensor in gpu['sensors'].values():
+                wp.launch(
+                    timing_kernels.record_samples,
+                    dim=self.nworld,
+                    inputs=[
+                        gpu['tick'],
+                        gpu['alive'],
+                        sensor['schedule'],
+                        sensor['cursor'],
+                        sensor['count'],
+                        data.qpos,
+                        data.qvel,
+                        gpu['command'],
+                        data.mocap_pos,
+                        data.mocap_quat,
+                        sensor['tick'],
+                        sensor['qpos'],
+                        sensor['qvel'],
+                        sensor['command'],
+                        sensor['mocap_pos'],
+                        sensor['mocap_quat'],
+                    ],
+                    device=device,
+                )
+        env._mjw.rne_postconstraint(env._model, data)
+
+    def _run_window(self):
+        env, wp = self.env, self.env._wp
+        if self._graph is not None:
+            wp.capture_launch(self._graph)
+        elif env._use_cuda_graph and self._graph_ready:
+            with wp.ScopedCapture() as capture:
+                self._launch_window()
+            self._graph = capture.graph
+            wp.capture_launch(self._graph)
+        else:
+            self._launch_window()
+            self._graph_ready = True
+        self.tick += self.window_ticks
+
+    def advance(self, duration):
+        """Simulate `duration` seconds (a multiple of the window) and return the samples delivered since the last call.
+
+        Returns:
+            Dict from sensor name to a dict of arrays over delivered samples: world, episode, capture_time and
+            arrival_time (s, episode time), qpos, qvel, command (the 7-d joint command at the capture tick), and pixels
+            (uint8, H x W x 3) for cameras. Also 'success': (nworld,) bool, whether each world's task is solved now.
+        """
+        self._ensure_buffers()
+        windows = _ticks(duration, self.dt) // self.window_ticks
+        if windows * self.window_ticks != _ticks(duration, self.dt):
+            raise ValueError(f'Duration {duration} s is not a multiple of the window {self.window_ticks * self.dt} s.')
+        for _ in range(int(windows)):
+            self._run_window()
+            self._collect()
+        self.env.compute_success_gpu()
+        self.success = self.env._gpu_success.numpy().astype(bool)
+        return self._deliver()
+
+    def _collect(self):
+        env = self.env
+        env._wp.synchronize()
+        arrays = None
+        for name, sensor in self.sensors.items():
+            buffers = self._gpu['sensors'][name]
+            count = buffers['count'].numpy().astype(np.int64)
+            if np.any(count > sensor.capacity):
+                raise RuntimeError(f'Sensor {name} captured more samples per window than its capacity.')
+            if not np.any(count):
+                continue
+            world, slot = np.nonzero(np.arange(sensor.capacity)[None] < count[:, None])
+            index = sensor.cursor[world] + slot
+            sensor.cursor += count
+            events = dict(
+                world=world,
+                episode=self.episode[world].copy(),
+                capture_tick=buffers['tick'].numpy()[world, slot].astype(np.int64),
+                arrival_tick=sensor.arrival[world, index],
+                qpos=buffers['qpos'].numpy()[world, slot],
+                qvel=buffers['qvel'].numpy()[world, slot],
+                command=buffers['command'].numpy()[world, slot],
+            )
+            if sensor.spec.camera is not None:
+                if arrays is None:
+                    arrays = env._get_arrays()
+                mocap = (buffers['mocap_pos'].numpy()[world, slot], buffers['mocap_quat'].numpy()[world, slot])
+                events['pixels'] = self._render_frames(sensor.spec.camera, world, events['qpos'], mocap, arrays)
+            sensor.queue.append(events)
+
+    def _render_frames(self, camera, world, qpos, mocap, arrays):
+        env, wp = self.env, self.env._wp
+        cpu = env.cpu_env
+        device = env.data.qpos.device
+        width, height, batch = cpu._render_width, cpu._render_height, self.render_batch
+        if camera not in self._render:
+            kwargs = dict(nworld=batch, nconmax=env._nconmax, njmax=env._njmax)
+            self._render[camera] = dict(
+                context=env._create_render_context(batch, [cpu.model.camera(camera).id]),
+                data=env._mjw.make_data(cpu.model, **kwargs),
+                pixels=wp.empty((batch, height, width, 3), dtype=wp.uint8, device=device),
+            )
+        render = self._render[camera]
+        data, rc = render['data'], render['context']
+        geom_rgba, mat_rgba = env._render_rgba(arrays)
+        nmocap = env.data.mocap_pos.shape[1]
+        frames = np.empty((len(world), height, width, 3), dtype=np.uint8)
+        for begin in range(0, len(world), batch):
+            rows = np.arange(begin, min(begin + batch, len(world)))
+            rows = np.concatenate([rows, np.full(batch - len(rows), rows[-1])])
+            data.qpos.assign(qpos[rows])
+            if nmocap > 0:
+                data.mocap_pos.assign(mocap[0][rows][:, :nmocap])
+                data.mocap_quat.assign(mocap[1][rows][:, :nmocap])
+            if geom_rgba is not None:
+                env._model.geom_rgba = wp.array(geom_rgba[world[rows]].astype(np.float32), dtype=wp.vec4, device=device)
+            if mat_rgba is not None:
+                env._model.mat_rgba = wp.array(mat_rgba[world[rows]].astype(np.float32), dtype=wp.vec4, device=device)
+            env._mjw.kinematics(env._model, data)
+            env._mjw.camlight(env._model, data)
+            env._mjw.refit_bvh(env._model, data, rc)
+            env._mjw.render(env._model, data, rc)
+            wp.launch(
+                env._ik_kernels.unpack_rgb,
+                dim=(batch, 1, width * height),
+                inputs=[rc.rgb_data, rc.rgb_adr],
+                outputs=[render['pixels']],
+                device=device,
+            )
+            n = min(batch, len(world) - begin)
+            frames[begin : begin + n] = render['pixels'].numpy()[:n]
+        return frames
+
+    def _deliver(self):
+        delivered = {}
+        for name, sensor in self.sensors.items():
+            events = _concat(sensor.queue)
+            if events is None:
+                delivered[name] = None
+                continue
+            ready = events['arrival_tick'] <= self.tick
+            sensor.queue = [_select(events, ~ready)] if not np.all(ready) else []
+            events = _select(events, ready)
+            start = self.start_tick[events['world']]
+            events['capture_time'] = (events.pop('capture_tick') - start) * self.dt
+            events['arrival_time'] = (events.pop('arrival_tick') - start) * self.dt
+            delivered[name] = events
+        delivered['success'] = self.success.copy()
+        return delivered
+
+
+def _concat(queue):
+    queue = [events for events in queue if len(events['world'])]
+    if not queue:
+        return None
+    return {key: np.concatenate([events[key] for events in queue]) for key in queue[0]}
+
+
+def _select(events, mask):
+    return {key: value[mask] for key, value in events.items()}

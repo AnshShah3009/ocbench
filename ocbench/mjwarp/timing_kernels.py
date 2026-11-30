@@ -1,0 +1,168 @@
+"""Warp kernels for irregular-time sensing and delayed chunked control (see ocbench.mjwarp.timing)."""
+
+# Explicit scalar constructors make mutable loop variables in Warp.
+# ruff: noqa: UP018, RUF046
+
+import warp as wp
+
+from ocbench.mjwarp.analytic_ik import _attach_pose, solve_ik, vec6
+from ocbench.mjwarp.primitives.primitive_kernels import _clamp_vec3
+
+INTERP_HOLD = 0
+INTERP_LINEAR = 1
+
+
+@wp.kernel
+def increment_tick(tick: wp.array(dtype=int)):
+    tick[0] = tick[0] + 1
+
+
+@wp.kernel
+def apply_chunk_control(
+    tick: wp.array(dtype=int),
+    alive: wp.array(dtype=int),
+    pending_start: wp.array(dtype=int),
+    pending_len: wp.array(dtype=int),
+    pending_targets: wp.array3d[float],
+    active_start: wp.array(dtype=int),
+    active_len: wp.array(dtype=int),
+    active_targets: wp.array3d[float],
+    anchor: wp.array2d[float],
+    command: wp.array2d[float],
+    ctrl: wp.array2d[float],
+    arm_actuator_ids: wp.array(dtype=int),
+    gripper_actuator_ids: wp.array(dtype=int),
+    arm_ctrl_low: wp.array(dtype=float),
+    arm_ctrl_high: wp.array(dtype=float),
+    gripper_actuator_count: int,
+    stride: int,
+    interpolation: int,
+):
+    """Write the joint command for the physics step that starts at `tick`.
+
+    Target k of a chunk starting at tick s is reached at tick s + (k + 1) * stride. With linear interpolation the
+    command moves from the previous target (or the command when the chunk took effect) to target k over that stride;
+    with hold it jumps to target k at s + k * stride. After the last target the command holds it.
+    """
+    world = wp.tid()
+    if alive[world] == 0:
+        return
+    t = tick[0]
+
+    if pending_start[world] >= 0 and t >= pending_start[world]:
+        n = pending_len[world]
+        for k in range(n):
+            for j in range(7):
+                active_targets[world, k, j] = pending_targets[world, k, j]
+        for j in range(7):
+            anchor[world, j] = command[world, j]
+        active_start[world] = pending_start[world]
+        active_len[world] = n
+        pending_start[world] = -1
+
+    n = active_len[world]
+    if n == 0:
+        return
+
+    rel = t - active_start[world]
+    k = rel // stride
+    for j in range(7):
+        value = float(0.0)
+        if k >= n:
+            value = active_targets[world, n - 1, j]
+        elif interpolation == INTERP_HOLD:
+            value = active_targets[world, k, j]
+        else:
+            start = float(anchor[world, j])
+            if k > 0:
+                start = active_targets[world, k - 1, j]
+            alpha = float(rel - k * stride + 1) / float(stride)
+            value = start + alpha * (active_targets[world, k, j] - start)
+        command[world, j] = value
+
+    for j in range(6):
+        ctrl[world, arm_actuator_ids[j]] = wp.clamp(command[world, j], arm_ctrl_low[j], arm_ctrl_high[j])
+    gripper = wp.clamp(command[world, 6], 0.0, 1.0)
+    for i in range(gripper_actuator_count):
+        ctrl[world, gripper_actuator_ids[i]] = 255.0 * gripper
+
+
+@wp.kernel
+def record_samples(
+    tick: wp.array(dtype=int),
+    alive: wp.array(dtype=int),
+    schedule: wp.array2d[int],
+    cursor: wp.array(dtype=int),
+    count: wp.array(dtype=int),
+    qpos: wp.array2d[float],
+    qvel: wp.array2d[float],
+    command: wp.array2d[float],
+    mocap_pos: wp.array2d[wp.vec3],
+    mocap_quat: wp.array2d[wp.quat],
+    out_tick: wp.array2d[int],
+    out_qpos: wp.array3d[float],
+    out_qvel: wp.array3d[float],
+    out_command: wp.array3d[float],
+    out_mocap_pos: wp.array3d[wp.vec3],
+    out_mocap_quat: wp.array3d[wp.quat],
+):
+    """Snapshot the state of every world whose next scheduled capture is at or before `tick`."""
+    world = wp.tid()
+    if alive[world] == 0:
+        return
+    t = tick[0]
+    capacity = out_tick.shape[1]
+    while cursor[world] < schedule.shape[1] and schedule[world, cursor[world]] <= t:
+        slot = count[world]
+        if slot < capacity:
+            out_tick[world, slot] = t
+            for i in range(qpos.shape[1]):
+                out_qpos[world, slot, i] = qpos[world, i]
+            for i in range(qvel.shape[1]):
+                out_qvel[world, slot, i] = qvel[world, i]
+            for i in range(7):
+                out_command[world, slot, i] = command[world, i]
+            for i in range(mocap_pos.shape[1]):
+                out_mocap_pos[world, slot, i] = mocap_pos[world, i]
+                out_mocap_quat[world, slot, i] = mocap_quat[world, i]
+        count[world] = slot + 1
+        cursor[world] = cursor[world] + 1
+
+
+@wp.kernel
+def cartesian_chunk_to_joint(
+    qpos: wp.array2d[float],
+    targets: wp.array3d[float],
+    lengths: wp.array(dtype=int),
+    arm_qpos_ids: wp.array(dtype=int),
+    limits: wp.array2d[float],
+    workspace_low: wp.vec3,
+    workspace_high: wp.vec3,
+    pinch_to_attach_pos: wp.vec3,
+    pinch_to_attach_rot: wp.mat33,
+    joint_targets: wp.array3d[float],
+    no_solution: wp.array2d[int],
+):
+    """Map absolute pinch poses (x, y, z, yaw, gripper) to joint targets with the analytic IK.
+
+    Each target's IK branch is the one nearest the previous target's solution, starting from the measured arm pose.
+    Unreachable targets keep the previous solution and set `no_solution`.
+    """
+    world = wp.tid()
+    reference, low, high = vec6(), vec6(), vec6()
+    for j in range(6):
+        reference[j] = qpos[world, arm_qpos_ids[j]]
+        low[j] = limits[j, 0]
+        high[j] = limits[j, 1]
+    for k in range(lengths[world]):
+        pos = _clamp_vec3(
+            wp.vec3(targets[world, k, 0], targets[world, k, 1], targets[world, k, 2]), workspace_low, workspace_high
+        )
+        attach_pos, attach_rot = _attach_pose(pos, targets[world, k, 3], pinch_to_attach_pos, pinch_to_attach_rot)
+        solution, failed = solve_ik(attach_pos, attach_rot, reference, low, high)
+        no_solution[world, k] = failed
+        if failed == 0:
+            reference = solution
+        for j in range(6):
+            joint_targets[world, k, j] = reference[j]
+        joint_targets[world, k, 6] = targets[world, k, 4]

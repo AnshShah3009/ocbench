@@ -10,6 +10,7 @@ def make_env(family, env_kwargs, nworld):
     if renderer not in ('mujoco', 'mjwarp'):
         raise ValueError(f'Unsupported renderer: {renderer}.')
     render_shadows = env_kwargs.pop('render_shadows', True)
+    env_kwargs.setdefault('physics_timestep', 0.002)
     env = _make_env(family, env_kwargs, nworld)
     env.renderer = renderer
     env.render_shadows = render_shadows
@@ -23,7 +24,6 @@ def _make_env(family, env_kwargs, nworld):
         return BlockMjWarpEnv(
             nworld=nworld,
             terminate_at_success=True,
-            physics_timestep=0.002,
             **env_kwargs,
         )
     if family == 'chamber':
@@ -32,7 +32,6 @@ def _make_env(family, env_kwargs, nworld):
         return ChamberMjWarpEnv(
             nworld=nworld,
             terminate_at_success=True,
-            physics_timestep=0.002,
             **env_kwargs,
         )
     if family == 'switch':
@@ -41,7 +40,6 @@ def _make_env(family, env_kwargs, nworld):
         return SwitchMjWarpEnv(
             nworld=nworld,
             terminate_at_success=True,
-            physics_timestep=0.002,
             **env_kwargs,
         )
     if family == 'hanoi':
@@ -50,7 +48,6 @@ def _make_env(family, env_kwargs, nworld):
         return HanoiMjWarpEnv(
             nworld=nworld,
             terminate_at_success=True,
-            physics_timestep=0.002,
             **env_kwargs,
         )
     if family == 'bowling':
@@ -59,7 +56,6 @@ def _make_env(family, env_kwargs, nworld):
         return BowlingMjWarpEnv(
             nworld=nworld,
             terminate_at_success=True,
-            physics_timestep=0.002,
             **env_kwargs,
         )
     raise ValueError(f'Unsupported MJWarp env family: {family}.')
