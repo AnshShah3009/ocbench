@@ -5,6 +5,12 @@ and commands a chunk of absolute joint targets that takes effect after a sampled
 with its exact capture and arrival times; an episode's samples end when it succeeds or times out (samples captured
 before then are kept even if they would arrive later).
 
+With --dense, the only stream is 'state': the full physics state and the interpolated joint command at every tick,
+with no latency or drops. Mocap poses and task state (e.g., button states), which change only between windows, are
+saved per window as 'window/<field>' (time is (windows, nworld) episode time). Irregular sensor streams, rendered
+frames, and delayed action-chunk labels can then be drawn from it with ocbench.mjwarp.timing.resample,
+StateRenderer, and chunk_labels.
+
 Output: one .npz per wave with keys '<sensor>/<field>' (world, capture_time, arrival_time, qpos, qvel, command, and
 pixels for cameras), 'chunk/<field>' (world, issue_time, start_time, targets), and 'episode/<field>' (world,
 reset_seed, success, end_time). Times are seconds since the episode start.
@@ -22,6 +28,7 @@ FLAGS = flags.FLAGS
 
 flags.DEFINE_string('env_name', 'block-lite-double-task1-v0', 'MJWarp environment name.')
 flags.DEFINE_string('save_dir', 'data/timed', 'Output directory.')
+flags.DEFINE_bool('dense', False, 'Record the physics state every tick instead of irregular sensor streams.')
 flags.DEFINE_integer('seed', 0, 'Random seed.')
 flags.DEFINE_integer('nworld', 256, 'Parallel episodes per wave.')
 flags.DEFINE_integer('num_waves', 1, 'Number of waves.')
@@ -31,12 +38,18 @@ flags.DEFINE_float('query_period', None, 'Oracle query period (s); defaults to t
 flags.DEFINE_float('proprio_rate', 500.0, 'Proprioception rate (Hz).')
 flags.DEFINE_float('proprio_jitter', 0.0002, 'Proprioception capture jitter std (s).')
 flags.DEFINE_float('proprio_latency', 0.002, 'Proprioception latency (s).')
+flags.DEFINE_float('proprio_dropout', 0.0, 'Proprioception dropout start probability.')
+flags.DEFINE_float('proprio_stall_prob', 0.0, 'Proprioception stall probability per sample.')
+flags.DEFINE_list('proprio_stall_time', ['0.002', '0.01'], 'Proprioception stall time (s), or low,high.')
 flags.DEFINE_list('cameras', ['front'], 'Camera sensors (MuJoCo camera names); empty for state only.')
 flags.DEFINE_list('camera_rate', ['30'], 'Camera rate (Hz), or low,high sampled per world and episode.')
 flags.DEFINE_float('camera_jitter', 0.002, 'Camera capture jitter std (s).')
 flags.DEFINE_float('camera_drift', 0.005, 'Camera clock-rate error std (relative).')
 flags.DEFINE_list('camera_latency', ['0.02', '0.06'], 'Camera latency (s), or low,high sampled per world and episode.')
-flags.DEFINE_float('camera_dropout', 0.02, 'Camera frame dropout probability.')
+flags.DEFINE_float('camera_dropout', 0.02, 'Camera frame dropout start probability.')
+flags.DEFINE_float('camera_dropout_burst', 1.5, 'Mean frames lost per camera dropout.')
+flags.DEFINE_float('camera_stall_prob', 0.02, 'Camera stall probability per frame.')
+flags.DEFINE_list('camera_stall_time', ['0.005', '0.03'], 'Camera stall time (s), or low,high.')
 flags.DEFINE_integer('width', 64, 'Camera image width.')
 flags.DEFINE_integer('height', 64, 'Camera image height.')
 flags.DEFINE_bool('shadows', False, 'Render shadows.')
@@ -85,15 +98,27 @@ def collect_wave(wave, rng):
     episode_time = FLAGS.episode_time or max_steps * control_timestep
 
     sensors = dict(
-        proprio=SensorSpec(rate_hz=FLAGS.proprio_rate, jitter=FLAGS.proprio_jitter, latency=FLAGS.proprio_latency)
+        proprio=SensorSpec(
+            rate_hz=FLAGS.proprio_rate,
+            jitter=FLAGS.proprio_jitter,
+            latency=FLAGS.proprio_latency,
+            dropout=FLAGS.proprio_dropout,
+            stall_prob=FLAGS.proprio_stall_prob,
+            stall_time=_range(FLAGS.proprio_stall_time),
+        )
     )
-    for camera in FLAGS.cameras:
+    if FLAGS.dense:
+        sensors = dict(state=SensorSpec(rate_hz=1.0 / FLAGS.physics_timestep))
+    for camera in [] if FLAGS.dense else FLAGS.cameras:
         sensors[camera] = SensorSpec(
             rate_hz=_range(FLAGS.camera_rate),
             jitter=FLAGS.camera_jitter,
             clock_drift=FLAGS.camera_drift,
             latency=_range(FLAGS.camera_latency),
             dropout=FLAGS.camera_dropout,
+            dropout_burst=FLAGS.camera_dropout_burst,
+            stall_prob=FLAGS.camera_stall_prob,
+            stall_time=_range(FLAGS.camera_stall_time),
             camera=camera,
         )
     chunk_len = int(round(query_period / FLAGS.stride))
@@ -103,7 +128,13 @@ def collect_wave(wave, rng):
         stride=FLAGS.stride, max_chunk_len=chunk_len, delay=_range(FLAGS.delay), interpolation=FLAGS.interpolation
     )
     timed = TimedMjWarpEnv(
-        env, sensors, control, window=query_period, max_episode_time=episode_time, seed=int(rng.integers(2**31))
+        env,
+        sensors,
+        control,
+        window=query_period,
+        max_episode_time=episode_time,
+        record_windows=FLAGS.dense,
+        seed=int(rng.integers(2**31)),
     )
     reset_seeds = rng.integers(2**32, size=FLAGS.nworld, dtype=np.uint32)
     timed.reset(seeds=reset_seeds)
@@ -148,6 +179,13 @@ def collect_wave(wave, rng):
         events = {key: np.concatenate([p[key] for p in parts]) for key in parts[0] if key != 'episode'}
         keep = events['capture_time'] <= end_time[events['world']]
         out.update({f'{name}/{key}': value[keep] for key, value in events.items()})
+    if FLAGS.dense:
+        out.pop('state/arrival_time')
+        log = timed.window_log
+        out['window/time'] = np.stack([(w['tick'] - w['start_tick']) * timed.dt for w in log])
+        for key in log[0]:
+            if key not in ('tick', 'start_tick'):
+                out[f'window/{key}'] = np.stack([w[key] for w in log])
     for key in ('world', 'issue_time', 'start_time', 'targets'):
         out[f'chunk/{key}'] = np.concatenate([c[key] for c in chunks])
     out['episode/world'] = np.arange(FLAGS.nworld)
@@ -166,9 +204,11 @@ def main(_):
         path = save_dir / f'wave{wave:04d}.npz'
         np.savez_compressed(path, **out)
         cams = ', '.join(f'{c}: {len(out.get(f"{c}/world", []))} frames' for c in FLAGS.cameras)
+        if FLAGS.dense:
+            cams = f'state: {len(out["state/world"])} ticks, {path.stat().st_size / 1e6:.0f} MB'
         print(
             f'{path}: success {out["episode/success"].mean():.3f}, '
-            f'proprio: {len(out["proprio/world"])} samples, {cams}, chunks: {len(out["chunk/world"])}'
+            f'proprio: {len(out.get("proprio/world", []))} samples, {cams}, chunks: {len(out["chunk/world"])}'
         )
 
 

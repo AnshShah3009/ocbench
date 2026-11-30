@@ -230,3 +230,79 @@ def test_cubic_carries_velocity_across_chunks(cuda):
     velocity = np.diff(np.concatenate(commands)) / 1e-3
     # Constant velocity from the end of the first segment until the second chunk's last segment.
     np.testing.assert_allclose(velocity[12:48], 1.0, atol=1e-3)
+
+
+def test_stalls_shift_later_captures():
+    rng = np.random.default_rng(0)
+    spec = SensorSpec(rate_hz=30.0, stall_prob=0.05, stall_time=0.017)
+    sensor = _Sensor('cam', spec, nworld=50, horizon=20.0, window_ticks=20, dt=0.001)
+    for world in range(50):
+        sensor.draw(world, start_tick=0, horizon_ticks=20000, dt=0.001, rng=rng)
+    intervals = np.concatenate([np.diff(row[row < np.iinfo(np.int32).max]) for row in sensor.capture])
+    # Regular intervals of 33 or 34 ticks, and stalled ones of 50 or 51; the cadence resumes after a stall.
+    regular, stalled = np.isin(intervals, (33, 34)), np.isin(intervals, (50, 51))
+    assert np.all(regular | stalled)
+    assert 0.03 < stalled.mean() < 0.07
+
+
+def test_dropout_bursts():
+    rng = np.random.default_rng(0)
+    spec = SensorSpec(rate_hz=100.0, dropout=0.02, dropout_burst=3.0)
+    sensor = _Sensor('cam', spec, nworld=50, horizon=20.0, window_ticks=20, dt=0.001)
+    for world in range(50):
+        sensor.draw(world, start_tick=0, horizon_ticks=20000, dt=0.001, rng=rng)
+    gaps = np.concatenate([np.diff(row[row < np.iinfo(np.int32).max]) for row in sensor.capture]) // 10 - 1
+    lost = gaps[gaps > 0]
+    assert 2.5 < lost.mean() < 3.5
+    assert lost.max() >= 6
+
+
+def test_dense_recording_reproduces_live_frames(cuda):
+    from ocbench.mjwarp.timing import StateRenderer
+
+    sensors = {
+        'state': SensorSpec(rate_hz=1000.0),
+        'front': SensorSpec(rate_hz=30.0, jitter=0.004, latency=0.0, camera='front'),
+    }
+    env, timed = _make('visual-block-double-task1-v0', sensors=sensors, renderer='mjwarp', render_shadows=False)
+    timed.record_windows = True
+    timed.reset(seed=0)
+    qpos = env.data.qpos.numpy()[:, env._arm_qpos_ids]
+    timed.submit(np.concatenate([qpos + 0.3, np.ones((8, 1))], axis=1)[:, None].astype(np.float32))
+    state, front = [], []
+    for _ in range(5):
+        events = timed.advance(0.02)
+        state.append(events['state'])
+        if events['front'] is not None:
+            front.append(events['front'])
+    state = {key: np.concatenate([e[key] for e in state]) for key in state[0]}
+    front = {key: np.concatenate([e[key] for e in front]) for key in front[0]}
+    # Every tick is recorded.
+    assert len(state['world']) == 8 * 100
+    # Rendering the dense state at a camera's capture tick reproduces the live frame.
+    window = timed.window_log[-1]
+    renderer = StateRenderer(env, 'front', batch=8)
+    rows = [
+        np.flatnonzero((state['world'] == w) & np.isclose(state['capture_time'], t))[0]
+        for w, t in zip(front['world'], front['capture_time'])
+    ]
+    frames = renderer.render(
+        state['qpos'][rows], window['mocap_pos'][front['world']], window['mocap_quat'][front['world']]
+    )
+    np.testing.assert_array_equal(frames, front['pixels'])
+
+
+def test_resample_and_chunk_labels():
+    from ocbench.mjwarp.timing import chunk_labels, resample
+
+    times = np.arange(1, 5001) * 1e-3
+    command = np.repeat(times[:, None], 7, axis=1)
+    rng = np.random.default_rng(0)
+    streams = resample(times, {'cam': SensorSpec(rate_hz=30.0, jitter=0.002, latency=0.04)}, 1e-3, rng)
+    index, capture, arrival = streams['cam']
+    np.testing.assert_allclose(times[index], capture)
+    np.testing.assert_allclose(arrival - capture, 0.04, atol=1e-9)
+    assert abs(len(index) - 150) <= 2
+    labels = chunk_labels(times, command, np.array([1.0, 4.99]), np.array([0.05, 0.05]), 0.02, 3)
+    np.testing.assert_allclose(labels[0, :, 0], [1.07, 1.09, 1.11])
+    np.testing.assert_allclose(labels[1, :, 0], 5.0)

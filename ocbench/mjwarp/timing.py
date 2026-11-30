@@ -53,7 +53,11 @@ class SensorSpec:
         clock_drift: Standard deviation of the per-episode relative error of the sensor clock rate.
         latency: Mean delay (s) between capture and delivery to the policy.
         latency_jitter: Standard deviation (s) of each sample's latency around the mean (latency stays >= 0).
-        dropout: Probability that a sample is never captured or delivered.
+        dropout: Probability that a dropout starts at a sample; dropped samples are never captured or delivered.
+        dropout_burst: Mean number of consecutive samples lost per dropout (geometric); 1 drops single samples.
+        stall_prob: Probability that a capture is late by `stall_time` (e.g., a bus or driver hiccup). Later captures
+            shift by the same amount, so the sensor resumes its rate from the new phase (e.g., 33, 33, 50, 33 ms).
+        stall_time: Extra delay (s) of a stalled capture; a range is sampled per stall.
         camera: MuJoCo camera name. None records proprioception (qpos, qvel, and the joint command) only.
     """
 
@@ -63,6 +67,9 @@ class SensorSpec:
     latency: Range = 0.0
     latency_jitter: float = 0.0
     dropout: float = 0.0
+    dropout_burst: float = 1.0
+    stall_prob: float = 0.0
+    stall_time: Range = 0.0
     camera: Optional[str] = None
 
 
@@ -92,6 +99,17 @@ def _sample(value, rng, size):
     if isinstance(value, (tuple, list)):
         return rng.uniform(value[0], value[1], size)
     return np.full(size, float(value))
+
+
+def _bursts(rng, n, start_prob, mean_length):
+    """Mask of samples lost in bursts that start with `start_prob` and have geometric lengths."""
+    if start_prob <= 0.0:
+        return np.zeros(n, dtype=bool)
+    index = np.arange(n)
+    starts = rng.random(n) < start_prob
+    lengths = rng.geometric(1.0 / max(mean_length, 1.0), n)
+    end = np.where(starts, index + lengths, 0)
+    return np.maximum.accumulate(end) > index
 
 
 def _upper(value):
@@ -125,13 +143,16 @@ class _Sensor:
         n = int(horizon_ticks * dt / period) + 2
         jitter = np.clip(spec.jitter * rng.standard_normal(n), -0.45 * period, 0.45 * period)
         times = rng.uniform(0.0, period) + period * np.arange(n) + jitter
-        ticks = start_tick + 1 + np.rint(np.maximum(times, 0.0) / dt).astype(np.int64)
+        if spec.stall_prob > 0.0:
+            stalls = np.where(rng.random(n) < spec.stall_prob, _sample(spec.stall_time, rng, n), 0.0)
+            times += np.cumsum(stalls)
+        ticks = start_tick + 1 + np.floor(np.maximum(times, 0.0) / dt + 1e-6).astype(np.int64)
         ticks = ticks[ticks < start_tick + horizon_ticks]
         drawn = len(ticks)
         ticks = np.unique(ticks)  # Draws that round to the same tick count as dropped.
         latency = _sample(spec.latency, rng, 1)[0] + spec.latency_jitter * rng.standard_normal(len(ticks))
         arrival = ticks + np.rint(np.maximum(latency, 0.0) / dt).astype(np.int64)
-        keep = rng.random(len(ticks)) >= spec.dropout
+        keep = ~_bursts(rng, len(ticks), spec.dropout, spec.dropout_burst)
         ticks, arrival = ticks[keep][: self.length], arrival[keep][: self.length]
         self.capture[world] = _NEVER
         self.arrival[world] = _NEVER
@@ -158,6 +179,7 @@ class TimedMjWarpEnv:
         max_episode_time: float = 60.0,
         render_batch: int = 128,
         pending_slots: int = 8,
+        record_windows: bool = False,
         seed: Optional[int] = None,
     ):
         from ocbench.mjwarp.envs.manipulation import ManipulationMjWarpEnv
@@ -192,6 +214,10 @@ class TimedMjWarpEnv:
         self._seq = np.zeros(nworld, dtype=np.int64)
         self._last_target = np.zeros((nworld, 7), dtype=np.float32)
         self._task_arrays = None
+        # With record_windows, the mocap poses and task state in effect during each window (they change only
+        # between windows), so dense state samples can be rendered later with `StateRenderer`.
+        self.record_windows = record_windows
+        self.window_log = []
         self._gpu = None
         self._graph = None
         self._graph_ready = False
@@ -484,9 +510,19 @@ class TimedMjWarpEnv:
 
     def _run_window(self):
         env, wp = self.env, self.env._wp
-        if any(sensor.spec.camera is not None for sensor in self.sensors.values()):
-            # State-dependent colors (e.g., button states) change only between windows.
+        if self.record_windows or any(sensor.spec.camera is not None for sensor in self.sensors.values()):
+            # Mocap poses and task state (e.g., button states) change only between windows.
             self._task_arrays = env._get_task_arrays()
+        if self.record_windows:
+            self.window_log.append(
+                dict(
+                    tick=self.tick,
+                    start_tick=self.start_tick.copy(),
+                    mocap_pos=env.data.mocap_pos.numpy(),
+                    mocap_quat=env.data.mocap_quat.numpy(),
+                    **self._task_arrays,
+                )
+            )
         if self._graph is not None:
             wp.capture_launch(self._graph)
         elif env._use_cuda_graph and self._graph_ready:
@@ -543,53 +579,12 @@ class TimedMjWarpEnv:
             )
             if sensor.spec.camera is not None:
                 mocap = (buffers['mocap_pos'].numpy()[world, slot], buffers['mocap_quat'].numpy()[world, slot])
-                events['pixels'] = self._render_frames(
-                    sensor.spec.camera, world, events['qpos'], mocap, self._task_arrays
-                )
+                camera = sensor.spec.camera
+                if camera not in self._render:
+                    self._render[camera] = StateRenderer(env, camera, self.render_batch)
+                task = {key: value[world] for key, value in self._task_arrays.items()}
+                events['pixels'] = self._render[camera].render(events['qpos'], *mocap, task)
             sensor.queue.append(events)
-
-    def _render_frames(self, camera, world, qpos, mocap, arrays):
-        env, wp = self.env, self.env._wp
-        cpu = env.cpu_env
-        device = env.data.qpos.device
-        width, height, batch = cpu._render_width, cpu._render_height, self.render_batch
-        if camera not in self._render:
-            kwargs = dict(nworld=batch, nconmax=env._nconmax, njmax=env._njmax)
-            self._render[camera] = dict(
-                context=env._create_render_context(batch, [cpu.model.camera(camera).id]),
-                data=env._mjw.make_data(cpu.model, **kwargs),
-                pixels=wp.empty((batch, height, width, 3), dtype=wp.uint8, device=device),
-            )
-        render = self._render[camera]
-        data, rc = render['data'], render['context']
-        geom_rgba, mat_rgba = env._render_rgba(arrays)
-        nmocap = env.data.mocap_pos.shape[1]
-        frames = np.empty((len(world), height, width, 3), dtype=np.uint8)
-        for begin in range(0, len(world), batch):
-            rows = np.arange(begin, min(begin + batch, len(world)))
-            rows = np.concatenate([rows, np.full(batch - len(rows), rows[-1])])
-            data.qpos.assign(qpos[rows])
-            if nmocap > 0:
-                data.mocap_pos.assign(mocap[0][rows][:, :nmocap])
-                data.mocap_quat.assign(mocap[1][rows][:, :nmocap])
-            if geom_rgba is not None:
-                env._model.geom_rgba = wp.array(geom_rgba[world[rows]].astype(np.float32), dtype=wp.vec4, device=device)
-            if mat_rgba is not None:
-                env._model.mat_rgba = wp.array(mat_rgba[world[rows]].astype(np.float32), dtype=wp.vec4, device=device)
-            env._mjw.kinematics(env._model, data)
-            env._mjw.camlight(env._model, data)
-            env._mjw.refit_bvh(env._model, data, rc)
-            env._mjw.render(env._model, data, rc)
-            wp.launch(
-                env._ik_kernels.unpack_rgb,
-                dim=(batch, 1, width * height),
-                inputs=[rc.rgb_data, rc.rgb_adr],
-                outputs=[render['pixels']],
-                device=device,
-            )
-            n = min(batch, len(world) - begin)
-            frames[begin : begin + n] = render['pixels'].numpy()[:n]
-        return frames
 
     def flush(self):
         """Return all captured samples that have not been delivered yet, regardless of their arrival time."""
@@ -622,3 +617,99 @@ def _concat(queue):
 
 def _select(events, mask):
     return {key: value[mask] for key, value in events.items()}
+
+
+class StateRenderer:
+    """Batch-render one camera of an MJWarp manipulation environment from recorded states.
+
+    Rendering only needs the pose state (qpos and mocap poses) and, for environments with state-dependent colors,
+    their task state (e.g., `button_states`), one row per frame.
+    """
+
+    def __init__(self, env, camera, batch=128):
+        if env._data is None:
+            raise ValueError('Call `reset` on the environment before rendering.')
+        env._ensure_ik_buffers()
+        self.env = env
+        cpu = env.cpu_env
+        wp = env._wp
+        self.batch = int(batch)
+        self.width, self.height = cpu._render_width, cpu._render_height
+        self.context = env._create_render_context(self.batch, [cpu.model.camera(camera).id])
+        self.data = env._mjw.make_data(cpu.model, nworld=self.batch, nconmax=env._nconmax, njmax=env._njmax)
+        self.pixels = wp.empty((self.batch, self.height, self.width, 3), dtype=wp.uint8, device=env.data.qpos.device)
+
+    def render(self, qpos, mocap_pos=None, mocap_quat=None, task_arrays=None):
+        """Return (n, height, width, 3) uint8 frames for n states."""
+        env, wp = self.env, self.env._wp
+        device = env.data.qpos.device
+        data, rc, batch = self.data, self.context, self.batch
+        qpos = np.asarray(qpos, dtype=np.float32)
+        geom_rgba, mat_rgba = env._render_rgba(task_arrays or {})
+        nmocap = env.data.mocap_pos.shape[1]
+        frames = np.empty((len(qpos), self.height, self.width, 3), dtype=np.uint8)
+        for begin in range(0, len(qpos), batch):
+            rows = np.arange(begin, min(begin + batch, len(qpos)))
+            rows = np.concatenate([rows, np.full(batch - len(rows), rows[-1])])
+            data.qpos.assign(qpos[rows])
+            if nmocap > 0:
+                data.mocap_pos.assign(np.asarray(mocap_pos, dtype=np.float32)[rows][:, :nmocap])
+                data.mocap_quat.assign(np.asarray(mocap_quat, dtype=np.float32)[rows][:, :nmocap])
+            if geom_rgba is not None:
+                env._model.geom_rgba = wp.array(geom_rgba[rows].astype(np.float32), dtype=wp.vec4, device=device)
+            if mat_rgba is not None:
+                env._model.mat_rgba = wp.array(mat_rgba[rows].astype(np.float32), dtype=wp.vec4, device=device)
+            env._mjw.kinematics(env._model, data)
+            env._mjw.camlight(env._model, data)
+            env._mjw.refit_bvh(env._model, data, rc)
+            env._mjw.render(env._model, data, rc)
+            wp.launch(
+                env._ik_kernels.unpack_rgb,
+                dim=(batch, 1, self.width * self.height),
+                inputs=[rc.rgb_data, rc.rgb_adr],
+                outputs=[self.pixels],
+                device=device,
+            )
+            n = min(batch, len(qpos) - begin)
+            frames[begin : begin + n] = self.pixels.numpy()[:n]
+        return frames
+
+
+def resample(times, sensors, dt, rng):
+    """Draw irregular sensor streams from one densely recorded episode.
+
+    Args:
+        times: (T,) capture times (s) of the dense samples, one per physics tick.
+        sensors: Dict from name to `SensorSpec` (camera names are only labels here).
+        dt: Physics timestep (s).
+        rng: NumPy random generator.
+
+    Returns:
+        Dict from sensor name to (index, capture_time, arrival_time): indices into the dense samples, and the times of
+        the delivered samples. Arrival times may exceed the episode end.
+    """
+    times = np.asarray(times)
+    ticks = np.rint(times / dt).astype(np.int64)
+    horizon = int(ticks[-1]) + 1
+    out = {}
+    for name, spec in sensors.items():
+        sensor = _Sensor(name, spec, 1, horizon * dt, 1, dt)
+        sensor.draw(0, 0, horizon, dt, rng)
+        capture = sensor.capture[0][sensor.capture[0] < _NEVER].astype(np.int64)
+        arrival = sensor.arrival[0][: len(capture)].astype(np.int64)
+        index = np.searchsorted(ticks, capture)
+        valid = (index < len(ticks)) & (ticks[np.minimum(index, len(ticks) - 1)] == capture)
+        out[name] = (index[valid], capture[valid] * dt, arrival[valid] * dt)
+    return out
+
+
+def chunk_labels(times, command, query_times, delay, stride, chunk_len):
+    """Action-chunk labels from a dense command: the targets a chunk queried at t would hold if it took effect at t + d.
+
+    Returns (n, chunk_len, 7) commands at t + d + (k + 1) * stride, holding the last command past the episode end.
+    """
+    times = np.asarray(times)
+    at = np.asarray(query_times)[:, None] + np.broadcast_to(delay, len(query_times))[:, None]
+    at = at + stride * np.arange(1, chunk_len + 1)[None]
+    index = np.clip(np.searchsorted(times, at - 1e-9), 0, len(times) - 1)
+    return np.asarray(command)[index]
