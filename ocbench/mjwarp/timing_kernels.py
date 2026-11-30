@@ -10,6 +10,7 @@ from ocbench.mjwarp.primitives.primitive_kernels import _clamp_vec3
 
 INTERP_HOLD = 0
 INTERP_LINEAR = 1
+INTERP_CUBIC = 2
 
 
 @wp.kernel
@@ -45,7 +46,9 @@ def apply_chunk_control(
     active_len: wp.array(dtype=int),
     active_targets: wp.array3d[float],
     anchor: wp.array2d[float],
+    anchor_rate: wp.array2d[float],
     command: wp.array2d[float],
+    rate: wp.array2d[float],
     ctrl: wp.array2d[float],
     arm_actuator_ids: wp.array(dtype=int),
     gripper_actuator_ids: wp.array(dtype=int),
@@ -60,8 +63,10 @@ def apply_chunk_control(
     Of the pending chunks whose start tick has come, the most recently submitted one takes effect if it is newer than
     the active chunk; it supersedes every older pending chunk. Target k of a chunk starting at tick s is reached at tick
     s + (k + 1) * stride. With linear interpolation the command moves from the previous target (or the command when the
-    chunk took effect) to target k over that stride; with hold it jumps to target k at s + k * stride. After the last
-    target the command holds it.
+    chunk took effect) to target k over that stride; with hold it jumps to target k at s + k * stride. Cubic
+    interpolation follows a Catmull-Rom (cubic Hermite) spline through the targets: it starts with the command's
+    velocity when the chunk takes effect and reaches the last target at rest. After the last target the command holds
+    it.
     """
     world = wp.tid()
     if alive[world] == 0:
@@ -81,6 +86,7 @@ def apply_chunk_control(
                 active_targets[world, k, j] = pending_targets[world, best, k, j]
         for j in range(7):
             anchor[world, j] = command[world, j]
+            anchor_rate[world, j] = rate[world, j] * float(stride)
         active_seq[world] = best_seq
         active_start[world] = pending_start[world, best]
         active_len[world] = n
@@ -96,6 +102,7 @@ def apply_chunk_control(
     k = rel // stride
     for j in range(7):
         value = float(0.0)
+        velocity = float(0.0)  # Per tick.
         if k >= n:
             value = active_targets[world, n - 1, j]
         elif interpolation == INTERP_HOLD:
@@ -104,8 +111,37 @@ def apply_chunk_control(
             start = float(anchor[world, j])
             if k > 0:
                 start = active_targets[world, k - 1, j]
+            end = active_targets[world, k, j]
             alpha = float(rel - k * stride + 1) / float(stride)
-            value = start + alpha * (active_targets[world, k, j] - start)
+            if interpolation == INTERP_LINEAR:
+                value = start + alpha * (end - start)
+                velocity = (end - start) / float(stride)
+            else:
+                # Tangents in units per stride.
+                before = float(anchor[world, j])
+                if k > 1:
+                    before = active_targets[world, k - 2, j]
+                start_tangent = float(anchor_rate[world, j])
+                if k > 0:
+                    start_tangent = 0.5 * (end - before)
+                end_tangent = float(0.0)
+                if k + 1 < n:
+                    end_tangent = 0.5 * (active_targets[world, k + 1, j] - start)
+                a2 = alpha * alpha
+                a3 = a2 * alpha
+                value = (
+                    (2.0 * a3 - 3.0 * a2 + 1.0) * start
+                    + (a3 - 2.0 * a2 + alpha) * start_tangent
+                    + (-2.0 * a3 + 3.0 * a2) * end
+                    + (a3 - a2) * end_tangent
+                )
+                velocity = (
+                    (6.0 * a2 - 6.0 * alpha) * start
+                    + (3.0 * a2 - 4.0 * alpha + 1.0) * start_tangent
+                    + (-6.0 * a2 + 6.0 * alpha) * end
+                    + (3.0 * a2 - 2.0 * alpha) * end_tangent
+                ) / float(stride)
+        rate[world, j] = velocity
         command[world, j] = value
 
     for j in range(6):

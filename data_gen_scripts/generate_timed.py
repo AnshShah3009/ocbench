@@ -42,7 +42,7 @@ flags.DEFINE_integer('height', 64, 'Camera image height.')
 flags.DEFINE_bool('shadows', False, 'Render shadows.')
 flags.DEFINE_float('stride', 0.02, 'Time (s) between targets in a chunk.')
 flags.DEFINE_list('delay', ['0.03', '0.1'], 'Control delay (s), or low,high sampled per world and chunk.')
-flags.DEFINE_enum('interpolation', 'linear', ['linear', 'hold'], 'Command interpolation between targets.')
+flags.DEFINE_enum('interpolation', 'linear', ['linear', 'hold', 'cubic'], 'Command interpolation between targets.')
 
 
 def _range(values):

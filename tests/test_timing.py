@@ -191,3 +191,42 @@ def test_switch_buttons_toggle(cuda):
         if np.any(env._gpu_button_states.numpy() != initial):
             break
     assert np.any(env._gpu_button_states.numpy() != initial)
+
+
+@pytest.mark.parametrize('interpolation', ['linear', 'cubic'])
+def test_interpolation_passes_through_targets(cuda, interpolation):
+    env, timed = _make(control=ControlSpec(stride=0.01, delay=0.0, interpolation=interpolation))
+    timed.reset(seed=0)
+    qpos = env.data.qpos.numpy()[:, env._arm_qpos_ids]
+    gripper = env.data.qpos.numpy()[:, env._gripper_opening_joint_id] / 0.8
+    base = np.concatenate([qpos, gripper[:, None]], axis=1)[:, None].astype(np.float32)
+    offsets = np.array([[0.01, 0.03, 0.06, 0.08], [0.1, 0.11, 0.11, 0.1]])
+    commands, times = [], []
+    for chunk in offsets:
+        targets = base.repeat(4, axis=1)
+        targets[:, :, 0] += chunk
+        timed.submit(targets)
+        events = _stream(timed.advance(0.03)['proprio'], 0)
+        commands.append(events['command'][:, 0] - qpos[0, 0])
+        times.append(events['capture_time'])
+    command, t = np.concatenate(commands), np.concatenate(times)
+    for time, value in ((0.01, 0.01), (0.02, 0.03), (0.03, 0.06), (0.04, 0.1), (0.05, 0.11)):
+        np.testing.assert_allclose(command[np.argmin(np.abs(t - time))], value, atol=1e-6)
+
+
+def test_cubic_carries_velocity_across_chunks(cuda):
+    env, timed = _make(control=ControlSpec(stride=0.01, delay=0.0, interpolation='cubic'))
+    timed.reset(seed=0)
+    qpos = env.data.qpos.numpy()[:, env._arm_qpos_ids]
+    gripper = env.data.qpos.numpy()[:, env._gripper_opening_joint_id] / 0.8
+    base = np.concatenate([qpos, gripper[:, None]], axis=1)[:, None].astype(np.float32)
+    commands = []
+    # A ramp at 1 rad/s split into two chunks; the second takes effect at 30 ms, when the first is at 0.03 rad.
+    for chunk in ([0.01, 0.02, 0.03, 0.04], [0.04, 0.05, 0.06, 0.07]):
+        targets = base.repeat(4, axis=1)
+        targets[:, :, 0] += chunk
+        timed.submit(targets)
+        commands.append(_stream(timed.advance(0.03)['proprio'], 0)['command'][:, 0] - qpos[0, 0])
+    velocity = np.diff(np.concatenate(commands)) / 1e-3
+    # Constant velocity from the end of the first segment until the second chunk's last segment.
+    np.testing.assert_allclose(velocity[12:48], 1.0, atol=1e-3)

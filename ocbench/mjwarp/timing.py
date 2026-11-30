@@ -36,6 +36,9 @@ from ocbench.mjwarp import timing_kernels
 
 Range = Union[float, tuple]
 _NEVER = np.iinfo(np.int32).max
+_INTERPOLATION = dict(
+    hold=timing_kernels.INTERP_HOLD, linear=timing_kernels.INTERP_LINEAR, cubic=timing_kernels.INTERP_CUBIC
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -73,7 +76,9 @@ class ControlSpec:
         stride: Time (s) between consecutive targets of a chunk; a multiple of the physics timestep.
         max_chunk_len: Maximum number of targets per chunk.
         delay: Delay (s) between submitting a chunk and its first tick; a range is sampled per world and submission.
-        interpolation: 'linear' moves to each target over one stride; 'hold' applies each target for one stride.
+        interpolation: 'linear' moves to each target over one stride; 'hold' applies each target for one stride; 'cubic'
+            follows a C1 Catmull-Rom spline through the targets, starting at the current command velocity and ending at
+            rest.
     """
 
     target_space: str = 'joint'
@@ -161,7 +166,7 @@ class TimedMjWarpEnv:
             raise TypeError('TimedMjWarpEnv requires an OCBench MJWarp manipulation environment.')
         if control.target_space not in ('joint', 'cartesian'):
             raise ValueError(f'Unsupported target space: {control.target_space}.')
-        if control.interpolation not in ('linear', 'hold'):
+        if control.interpolation not in ('linear', 'hold', 'cubic'):
             raise ValueError(f'Unsupported interpolation: {control.interpolation}.')
         self.env = env
         self.control = control
@@ -230,7 +235,9 @@ class TimedMjWarpEnv:
             active_len=wp.zeros(nworld, dtype=wp.int32, device=device),
             active_targets=wp.zeros((nworld, h, 7), dtype=wp.float32, device=device),
             anchor=wp.zeros((nworld, 7), dtype=wp.float32, device=device),
+            anchor_rate=wp.zeros((nworld, 7), dtype=wp.float32, device=device),
             command=wp.zeros((nworld, 7), dtype=wp.float32, device=device),
+            rate=wp.zeros((nworld, 7), dtype=wp.float32, device=device),
             sensors={},
         )
         for name, sensor in self.sensors.items():
@@ -295,7 +302,13 @@ class TimedMjWarpEnv:
         self._last_target[world_ids] = command[world_ids]
         # Chunks submitted in an earlier episode never take effect.
         self._seq[world_ids] += 1
-        for key, value in (('pending_seq', -1), ('active_seq', self._seq[world_ids]), ('active_len', 0), ('alive', 1)):
+        for key, value in (
+            ('pending_seq', -1),
+            ('active_seq', self._seq[world_ids]),
+            ('active_len', 0),
+            ('alive', 1),
+            ('rate', 0.0),
+        ):
             array = gpu[key].numpy()
             array[world_ids] = value
             gpu[key].assign(array)
@@ -426,7 +439,9 @@ class TimedMjWarpEnv:
                     gpu['active_len'],
                     gpu['active_targets'],
                     gpu['anchor'],
+                    gpu['anchor_rate'],
                     gpu['command'],
+                    gpu['rate'],
                     data.ctrl,
                     env._gpu_arm_actuator_ids,
                     env._gpu_gripper_actuator_ids,
@@ -434,9 +449,7 @@ class TimedMjWarpEnv:
                     env._gpu_arm_ctrl_high,
                     len(env._gripper_actuator_ids),
                     self.stride_ticks,
-                    timing_kernels.INTERP_LINEAR
-                    if self.control.interpolation == 'linear'
-                    else timing_kernels.INTERP_HOLD,
+                    _INTERPOLATION[self.control.interpolation],
                 ],
                 device=device,
             )
